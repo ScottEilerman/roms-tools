@@ -4,6 +4,8 @@ import typing as t
 import numpy as np
 import xarray as xr
 
+from roms_tools.analysis.cdr_budget import REQUIRED_VARS, compute_cdr_budget
+
 # Molar mass of CO2 (kg mol^-1), 44.0095 g mol^-1 (IUPAC-style value for conversions).
 _MOLAR_MASS_CO2_KG_PER_MOL = 44.0095e-3
 
@@ -24,7 +26,11 @@ _INTERIOR: t.Final[dict[str, slice]] = {
 
 
 def compute_cdr_metrics(
-    ds: xr.Dataset, grid_ds: xr.Dataset, source_role: SourceRole = "release"
+    ds: xr.Dataset,
+    grid_ds: xr.Dataset,
+    source_role: SourceRole = "release",
+    boundary: xr.Dataset | None = None,
+    region_masks: xr.Dataset | None = None,
 ) -> xr.Dataset:
     """
     Compute Carbon Dioxide Removal (CDR) metrics from model output.
@@ -41,6 +47,11 @@ def compute_cdr_metrics(
 
     Copies selected tracer and flux variables and computes grid cell areas
     and averaging window durations.
+
+    When `boundary` or `region_masks` is given, the interior alkalinity and DIC
+    budgets are also computed (see `compute_cdr_budget`): the change in inventory
+    equals release (plus air-sea uptake for DIC) minus the export through the open
+    boundaries, in mol. Without them the output is unchanged.
 
     Parameters
     ----------
@@ -85,9 +96,12 @@ def compute_cdr_metrics(
     ------
     ValueError
         If `source_role` is not one of ``SOURCE_ROLES``, or if ``source_role="release"``
-        and the source violates the release sign constraints.
+        and the source violates the release sign constraints. With `boundary` or
+        `region_masks`: malformed window times, units, `boundary` or masks, or a
+        nonzero anomaly source on the outer ring (see `compute_cdr_budget`).
     KeyError
-        If required variables are missing from `ds` or `grid_ds`.
+        If required variables are missing from `ds` or `grid_ds` (including the
+        budget variables when `boundary` or `region_masks` is given).
     """
     if source_role not in SOURCE_ROLES:
         raise ValueError(
@@ -105,6 +119,9 @@ def compute_cdr_metrics(
         "hDIC",
         "hDIC_ALT_CO2",
     ]
+    budget_requested = boundary is not None or region_masks is not None
+    if budget_requested:
+        ds_vars += [v for v in REQUIRED_VARS if v not in ds_vars]
     grid_vars = ["pm", "pn"]
 
     # Check that all required variables exist
@@ -136,6 +153,12 @@ def compute_cdr_metrics(
         long_name="Duration of each averaging window",
         units="s",
     )
+
+    # Validates the budget inputs before the metrics below read the fields.
+    if budget_requested:
+        ds_cdr.update(
+            compute_cdr_budget(ds, ds_cdr["area"], _INTERIOR, boundary, region_masks)
+        )
 
     _validate_source(ds, source_role)
 

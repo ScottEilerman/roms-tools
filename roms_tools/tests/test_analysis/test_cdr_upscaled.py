@@ -9,6 +9,7 @@ import pytest
 import xarray as xr
 
 from roms_tools import Ensemble, UpscaledCDR
+from roms_tools.analysis import cdr_budget as cb
 from roms_tools.analysis.cdr_analysis import (
     _native_carbon_amount_to_tonnes_co2_scale,
     compute_cdr_metrics,
@@ -30,6 +31,7 @@ def _make_domain(
     hdic_diff: np.ndarray,
     alk: float,
     dic: float,
+    budget: bool = False,
 ) -> xr.Dataset:
     """Compute the ds_cdr of a synthetic domain (as ROMSOutput would)."""
     lat, lon = np.meshgrid(
@@ -67,7 +69,49 @@ def _make_domain(
             "pn": (("eta_rho", "xi_rho"), np.ones((N, N))),
         }
     )
-    return compute_cdr_metrics(ds, grid_ds, source_role=role)  # type: ignore[arg-type]
+    if not budget:
+        return compute_cdr_metrics(ds, grid_ds, source_role=role)  # type: ignore[arg-type]
+
+    # Budget inputs: the sources are also the ALT sources on the outer ring only.
+    ring = np.ones((N, N), bool)
+    ring[1:-1, 1:-1] = False
+    for x in ("ALK", "DIC"):
+        ds[f"{x}_ALT_source"] = ds[f"{x}_source"].where(ring, 0.0)
+        ds[f"h{x}"] = ds["hDIC"].copy()
+        ds[f"h{x}_ALT_CO2"] = ds["hDIC_ALT_CO2"].copy()
+    units = {
+        "meq/m^3": ("hALK", "hALK_ALT_CO2"),
+        "mmol/m^3": ("hDIC", "hDIC_ALT_CO2"),
+        "meq/s": ("ALK_source", "ALK_ALT_source"),
+        "mmol/s": ("DIC_source", "DIC_ALT_source"),
+        "mmol/m^2/s": ("FG_CO2", "FG_ALT_CO2"),
+    }
+    for unit, names in units.items():
+        for name in names:
+            ds[name].attrs["units"] = unit
+    # _uscl windows equal the _cdr windows; the south side exports a constant 2.
+    boundary = xr.Dataset(
+        {
+            "avg_begin_time": ("time", np.arange(NT, dtype=float) - 1),
+            "avg_end_time": ("time", np.arange(NT, dtype=float)),
+            "ALK_add_south": (
+                ("time", "s_rho", "xi_rho"),
+                np.full((NT, 1, N), 2.0),
+                {"units": "meq/m^3 * m3/s"},
+            ),
+            "DIC_add_south": (
+                ("time", "s_rho", "xi_rho"),
+                np.full((NT, 1, N), 1.0),
+                {"units": "mmol/m^3 * m3/s"},
+            ),
+        }
+    )
+    return compute_cdr_metrics(
+        ds,
+        grid_ds,
+        source_role=role,  # type: ignore[arg-type]
+        boundary=boundary,
+    )
 
 
 def _hdic_mid() -> np.ndarray:
@@ -542,3 +586,68 @@ def test_domains_from_netcdf_paths(domains, tmp_path: Path):
     from_files.to_netcdf(tmp_path / "combined.nc")
     with xr.open_dataset(tmp_path / "combined.nc") as reloaded:
         xr.testing.assert_allclose(reloaded, in_memory)
+
+
+def _domains_with_budget(domains):
+    kwargs = dict(
+        lon_range=(9.6, 11.4),
+        lat_range=(19.6, 21.4),
+        pm_pn=1.0,
+        role="release",
+        fg_diff=2.0,
+        hdic_diff=np.full((NT, 1, N, N), 3.0),
+        alk=1.0,
+        dic=-1.0,
+    )
+    return {**domains, "child": _make_domain(**kwargs, budget=True)}
+
+
+def test_budget_variables_carried_per_domain(domains):
+    with_budget = _domains_with_budget(domains)
+    child = with_budget["child"]
+    ds = UpscaledCDR(with_budget).ds
+    for name in (
+        cb.EXPORT["ALK"],
+        cb.CUMULATIVE_EXPORT["DIC"],
+        cb.RESIDUAL["ALK"],
+        cb.INVENTORY["DIC"],
+        cb.CUMULATIVE_UPTAKE,
+    ):
+        out = ds[f"child_{name.removeprefix('cdr_')}"]
+        np.testing.assert_array_equal(out.values, child[name].values)
+        assert out.attrs == child[name].attrs
+    assert ds["child_ALK_export"].dims == ("time", "child_boundary")
+    assert list(ds["child_boundary"].values) == ["south"]
+    # Exports are a constant 2 meq/m^3*m3/s per source cell for 1 s windows
+    np.testing.assert_allclose(
+        ds["child_cumulative_ALK_export"].sel(child_boundary="south"),
+        [0, 2e-3 * N, 4e-3 * N],
+    )
+    # No domain-summed budget variable, and no budget variables for the others
+    assert not [v for v in ds.data_vars if v.startswith("cdr_") and "export" in v]
+    assert not [
+        v for v in ds.data_vars if v.startswith(("mid_", "outer_")) and "export" in v
+    ]
+
+
+def test_budget_variables_reindexed_to_union_of_times(domains):
+    with_budget = _domains_with_budget(domains)
+    # The child lacks the first record that the other domains have
+    with_budget["child"] = with_budget["child"].isel(time=slice(1, None))
+    ds = UpscaledCDR(with_budget).ds
+    exp = ds["child_cumulative_ALK_export"]
+    assert exp.sizes["time"] == NT
+    assert exp.isel(time=0).isnull().all()
+    np.testing.assert_array_equal(
+        exp.isel(time=slice(1, None)).values,
+        with_budget["child"][cb.CUMULATIVE_EXPORT["ALK"]].values,
+    )
+
+
+def test_existing_variables_unchanged_by_budget(domains):
+    base = UpscaledCDR(domains).ds
+    with_budget = UpscaledCDR(_domains_with_budget(domains)).ds
+    assert set(base.data_vars) <= set(with_budget.data_vars)
+    assert "child_boundary" not in base.dims
+    for name in base.data_vars:
+        xr.testing.assert_allclose(base[name], with_budget[name])

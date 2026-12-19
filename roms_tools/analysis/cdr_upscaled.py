@@ -13,6 +13,7 @@ import xarray as xr
 from matplotlib.path import Path as MplPath
 
 from roms_tools.analysis.cdr_analysis import _INTERIOR, SOURCE_ROLES
+from roms_tools.analysis.cdr_budget import BOUNDARY_DIM, BUDGET_VARS, REGION_DIM
 from roms_tools.plot import _add_boundary_to_ax, _add_gridlines, get_projection
 
 _FLUX_UPTAKE = "cdr_carbon_uptake_from_flux"
@@ -34,6 +35,11 @@ _COMBINED_VARS = (*_SERIES_VARS, _FLUX_EFFICIENCY, _DIC_EFFICIENCY, _CLOSURE_RES
 def _domain_var(domain: str, var: str) -> str:
     """Name of a domain's own `var` series in the combined dataset."""
     return f"{domain}_{var.removeprefix('cdr_')}"
+
+
+def _budget_vars(ds: xr.Dataset) -> list[str]:
+    """The budget variables a domain's dataset carries, if any."""
+    return [v for v in BUDGET_VARS if v in ds.data_vars]
 
 
 def _footprint_var(parent: str, child: str) -> str:
@@ -204,7 +210,7 @@ class UpscaledCDR:
                 *(
                     _domain_var(n, v)
                     for n in names
-                    for v in (_FLUX_UPTAKE, _DIC_UPTAKE)
+                    for v in (_FLUX_UPTAKE, _DIC_UPTAKE, *_budget_vars(datasets[n]))
                 ),
                 *(_footprint_var(p, c) for c, p in pairwise(names)),
             ]
@@ -322,8 +328,8 @@ class UpscaledCDR:
         Returns
         -------
         dict[str, xr.Dataset]
-            For each domain, its cumulative source and uptake series on the common
-            time axis.
+            For each domain, its cumulative source and uptake series, and the budget
+            variables it carries, on the common time axis.
         """
         all_times = np.unique(
             np.concatenate([ds["time"].values for ds in datasets.values()])
@@ -343,7 +349,7 @@ class UpscaledCDR:
                 ", ".join(shorter),
             )
         return {
-            name: ds[list(_SERIES_VARS)].reindex(time=all_times)
+            name: ds[[*_SERIES_VARS, *_budget_vars(ds)]].reindex(time=all_times)
             for name, ds in datasets.items()
         }
 
@@ -509,6 +515,19 @@ class UpscaledCDR:
         for n in names:
             for var in (_FLUX_UPTAKE, _DIC_UPTAKE):
                 out[_domain_var(n, var)] = aligned[n][var]
+                out[_domain_var(n, var)].attrs = dict(datasets[n][var].attrs)
+
+        for n in names:
+            # The budget dimensions are per domain: sides and regions differ.
+            renames = {
+                BOUNDARY_DIM: f"{n}_{BOUNDARY_DIM}",
+                REGION_DIM: f"{n}_{REGION_DIM}",
+            }
+            for var in _budget_vars(datasets[n]):
+                da = aligned[n][var]
+                out[_domain_var(n, var)] = da.rename(
+                    {d: r for d, r in renames.items() if d in da.dims}
+                )
                 out[_domain_var(n, var)].attrs = dict(datasets[n][var].attrs)
 
         out[_CLOSURE_RESIDUAL] = out[_FLUX_UPTAKE] - out[_DIC_UPTAKE]
