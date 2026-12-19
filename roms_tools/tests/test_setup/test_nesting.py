@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
+import netCDF4
 import numpy as np
 import pytest
 import xarray as xr
@@ -929,6 +930,87 @@ class TestNesting:
                     "north": False,
                 },
             )
+
+    @staticmethod
+    def _nc_dims(path):
+        """Return ``{name: length}`` and the variable names of a NetCDF file."""
+        with netCDF4.Dataset(path) as nc:
+            return {k: len(v) for k, v in nc.dimensions.items()}, set(nc.variables)
+
+    @staticmethod
+    def _sides(*open_sides):
+        return {side: side in open_sides for side in ("south", "east", "north", "west")}
+
+    def _write(self, tmp_path, name, parent, child, open_sides, **kwargs):
+        ds = make_nesting_info(
+            parent,
+            child,
+            filepath=tmp_path / name,
+            prefix="nest",
+            boundaries=self._sides(*open_sides),
+            **kwargs,
+        )
+        # What xarray alone writes for the returned dataset
+        ds.to_netcdf(tmp_path / f"{name}_xr.nc")
+        return (
+            self._nc_dims(tmp_path / f"{name}.nc"),
+            self._nc_dims(tmp_path / f"{name}_xr.nc"),
+            ds,
+        )
+
+    @pytest.mark.parametrize(
+        "open_sides, missing",
+        [
+            (("east",), {"nest_xi_rho"}),
+            (("west",), {"nest_xi_rho"}),
+            (("east", "west"), {"nest_xi_rho"}),
+            (("north",), {"nest_eta_rho"}),
+            (("south", "north"), {"nest_eta_rho"}),
+        ],
+    )
+    def test_nesting_file_defines_child_size_dimensions(
+        self, tmp_path, big_grid, small_grid, open_sides, missing
+    ):
+        both = {"nest_xi_rho", "nest_eta_rho"}
+        (all_dims, all_vars), (all_xr_dims, _), _ = self._write(
+            tmp_path, "all", big_grid, small_grid, ("south", "east", "north", "west")
+        )
+        # (c) A file with all four sides open gains no dimension
+        assert all_dims == all_xr_dims
+        assert both <= set(all_dims)
+        assert all_dims["nest_xi_rho"] == small_grid.ds.sizes["xi_rho"]
+        assert all_dims["nest_eta_rho"] == small_grid.ds.sizes["eta_rho"]
+
+        (dims, variables), (xr_dims, xr_vars), ds = self._write(
+            tmp_path, "part", big_grid, small_grid, open_sides
+        )
+        # (a) Both dimensions are present, with the lengths of the four-sided file
+        assert both <= set(dims)
+        for name in both:
+            assert dims[name] == all_dims[name]
+        # (b) The only difference from what xarray writes is the missing dimension(s)
+        assert set(xr_dims) == set(dims) - missing
+        assert {k: v for k, v in dims.items() if k not in missing} == xr_dims
+        assert variables == xr_vars == set(ds.variables)
+        assert not (missing & set(ds.sizes))
+
+    def test_nesting_file_child_size_dimensions_netcdf3(
+        self, tmp_path, big_grid, small_grid
+    ):
+        (dims, variables), (_, xr_vars), _ = self._write(
+            tmp_path,
+            "classic",
+            big_grid,
+            small_grid,
+            ("east",),
+            format="NETCDF3_CLASSIC",
+        )
+        assert dims["nest_xi_rho"] == small_grid.ds.sizes["xi_rho"]
+        assert dims["nest_eta_rho"] == small_grid.ds.sizes["eta_rho"]
+        assert variables == xr_vars
+        with xr.open_dataset(tmp_path / "classic.nc") as ds:
+            assert "nest_east_r" in ds
+            ds.nest_east_r.load()
 
     def test_no_error_if_child_boundary_entirely_on_land(self):
         parent_grid = Grid(
