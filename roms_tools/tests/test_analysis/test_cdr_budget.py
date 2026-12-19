@@ -1,5 +1,7 @@
 import logging
 
+import dask
+import dask.array as da
 import numpy as np
 import pytest
 import xarray as xr
@@ -234,8 +236,9 @@ def test_uscl_windows_must_align(case):
     shifted = b.assign(
         avg_begin_time=b["avg_begin_time"] + 100, avg_end_time=b["avg_end_time"] + 100
     )
-    with pytest.raises(ValueError, match="begins at the first|No _uscl window begins"):
+    with pytest.raises(ValueError, match="No _uscl window begins") as err:
         case.run(boundary=shifted)
+    assert "whole multiple of the _uscl period" in str(err.value)
 
     gap = b.assign(
         avg_begin_time=b["avg_begin_time"].where(
@@ -520,3 +523,108 @@ def test_existing_outputs_unchanged_without_budget_inputs(case):
     with_budget = case.run(region_masks=_halves())
     for name in base.data_vars:
         xr.testing.assert_identical(base[name], with_budget[name])
+
+
+def test_source_sign_error_comes_before_ring_error(case):
+    # Both the sign check and the ring check would fail; the cheap sign check of
+    # the metrics runs first, so the ring error is not what is reported.
+    case.ds["ALK_source"] = case.ds["ALK_source"] - 1e3
+    case.ds["ALK_ALT_source"][:, :, 0, :] += 1.0
+    with pytest.raises(ValueError, match="'ALK_source' contains negative"):
+        case.run()
+
+
+def test_budget_errors_come_before_the_source_check(case):
+    case.ds["ALK_source"] = case.ds["ALK_source"] - 1e3
+    case.ds["hALK"].attrs["units"] = "kg"
+    with pytest.raises(ValueError, match="hALK"):
+        case.run()
+
+
+def _counted(arr, counts, name):
+    """A dask array of `arr` with one chunk per record, counting chunk loads."""
+
+    def load(i):
+        counts[name] += 1
+        return arr[i]
+
+    chunks = [
+        da.from_delayed(dask.delayed(load)(i), arr.shape[1:], arr.dtype)
+        for i in range(arr.shape[0])
+    ]
+    return da.stack(chunks)
+
+
+def test_each_field_is_read_once_with_a_budget(case):
+    counts = {}
+    ds = case.ds.copy()
+    fields = [v for v in ds.data_vars if ds[v].ndim >= 3]
+    for v in fields:
+        counts[v] = 0
+        ds[v] = (ds[v].dims, _counted(ds[v].values, counts, v), ds[v].attrs)
+    with dask.config.set(scheduler="synchronous"):
+        compute_cdr_metrics(ds, case.grid, boundary=case.boundary)
+    passes = {v: counts[v] / NT for v in fields}
+    # _validate_source reads each source once, the metrics and budget share one pass.
+    expected = {v: 1 for v in fields}
+    expected["ALK_source"] = expected["DIC_source"] = 2
+    assert passes == expected
+
+
+def test_fill_and_nan_window_times_name_the_averaging_flag(case):
+    fill = cb._NC_FILL_DOUBLE
+    for bad in (fill, np.nan):
+        ds = case.ds.copy()
+        ds["avg_begin_time"] = ds["avg_begin_time"] * 0 + bad
+        ds["avg_end_time"] = ds["avg_end_time"] * 0 + bad
+        with pytest.raises(ValueError, match="wrt_cdr_avg = .true."):
+            compute_cdr_metrics(ds, case.grid, boundary=case.boundary)
+        b = case.boundary.copy()
+        b["avg_begin_time"] = b["avg_begin_time"] * 0 + bad
+        with pytest.raises(ValueError, match="boundary avg_begin_time holds fill"):
+            case.run(boundary=b)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.int8, bool])
+def test_numeric_masks_equal_bool_masks(case, dtype):
+    ref = case.run(region_masks=_halves())
+    masks = xr.Dataset({k: v.astype(dtype) for k, v in _halves().items()})
+    out = case.run(region_masks=masks)
+    xr.testing.assert_identical(out, ref)
+
+
+@pytest.mark.parametrize("bad", [0.5, np.nan])
+def test_non_binary_float_masks_raise(case, bad):
+    mask = np.zeros((NE, NX))
+    mask[0, 0] = bad
+    with pytest.raises(ValueError, match="only 0 and 1"):
+        case.run(region_masks=xr.Dataset({"m": (("eta_rho", "xi_rho"), mask)}))
+
+
+def test_uscl_gap_outside_the_used_span_is_accepted(case):
+    ref = case.run()
+    b = case.boundary
+    # The windows before the first _cdr end (the first two) get a gap.
+    gap = b.assign(
+        avg_begin_time=b["avg_begin_time"].where(
+            b["time"] != 1, b["avg_begin_time"] - 50
+        )
+    )
+    out = case.run(boundary=gap)
+    xr.testing.assert_identical(out, ref)
+    # A gap inside the used span still raises.
+    inside = b.assign(
+        avg_begin_time=b["avg_begin_time"].where(
+            b["time"] != 5, b["avg_begin_time"] + 50
+        )
+    )
+    with pytest.raises(ValueError, match="window 5 begins"):
+        case.run(boundary=inside)
+
+
+def test_unsorted_uscl_records_give_the_same_export(case):
+    ref = case.run()
+    order = np.random.default_rng(3).permutation(case.boundary.sizes["time"])
+    assert (order != np.arange(order.size)).any()
+    out = case.run(boundary=case.boundary.isel(time=order))
+    xr.testing.assert_identical(out, ref)

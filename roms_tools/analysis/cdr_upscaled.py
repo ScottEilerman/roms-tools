@@ -515,7 +515,6 @@ class UpscaledCDR:
         for n in names:
             for var in (_FLUX_UPTAKE, _DIC_UPTAKE):
                 out[_domain_var(n, var)] = aligned[n][var]
-                out[_domain_var(n, var)].attrs = dict(datasets[n][var].attrs)
 
         for n in names:
             # The budget dimensions are per domain: sides and regions differ.
@@ -528,7 +527,6 @@ class UpscaledCDR:
                 out[_domain_var(n, var)] = da.rename(
                     {d: r for d, r in renames.items() if d in da.dims}
                 )
-                out[_domain_var(n, var)].attrs = dict(datasets[n][var].attrs)
 
         out[_CLOSURE_RESIDUAL] = out[_FLUX_UPTAKE] - out[_DIC_UPTAKE]
         out[_CLOSURE_RESIDUAL].attrs.update(

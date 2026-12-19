@@ -3,6 +3,7 @@
 import logging
 import re
 import typing as t
+from dataclasses import dataclass
 
 import dask
 import numpy as np
@@ -46,6 +47,9 @@ _DIMS_3D: t.Final = ("s_rho", "eta_rho", "xi_rho")
 _DIMS_2D: t.Final = ("eta_rho", "xi_rho")
 # Window times are compared to this tolerance (s); output is written to the second.
 _TIME_TOL_S: t.Final = 1.0
+# netCDF's default double fill value: what ucla-roms writes into avg_begin_time and
+# avg_end_time when averaging is off.
+_NC_FILL_DOUBLE: t.Final = 9.969209968386869e36
 _NEGATIVE_SHARE_WARN: t.Final = 0.01
 _AMOUNT = re.compile(r"(?<![a-z])([mu]?)(eq|mol)(?![a-z])")
 _AMOUNT_FACTOR: t.Final = {"": 1.0, "m": 1e-3, "u": 1e-6}
@@ -137,7 +141,8 @@ def _build_meta() -> dict[str, dict[str, str]]:
             f"{x} budget residual as a fraction of the ALK release",
             "nondimensional",
             f"{x} residual divided by the interior ALK anomaly release summed over "
-            "windows 0..k; NaN where that is zero",
+            "windows 0..k of the records given (from window 0 of the files passed, "
+            "not from the start of the release); NaN where that is zero",
         )
     meta[REGION_OUTFLOW["ALK"]] = _meta(
         "Cumulative ALK net outflow per region",
@@ -172,6 +177,10 @@ def compute_cdr_budget(
     k = 0..n of ``ds``; the budget starts at record 0, so cumulative terms are 0
     there and per-window export is NaN. See `compute_cdr_metrics` for the inputs.
 
+    The residual fraction divides by the cumulative ALK release over the records
+    of `ds`, from its window 0, not since the release began: for a later segment
+    of a run it is relative to that segment's release.
+
     Parameters
     ----------
     ds : xr.Dataset
@@ -185,7 +194,8 @@ def compute_cdr_budget(
         ``_uscl`` output: ``ALK_add_<side>``/``DIC_add_<side>`` per open side.
         Required for the export and residual variables.
     region_masks : xr.Dataset, optional
-        Data variables are (eta_rho, xi_rho) masks (bool, or integer 0/1).
+        Data variables are (eta_rho, xi_rho) masks: bool, or numeric holding only
+        0 and 1 (no NaN), as a netCDF integer mask with a ``_FillValue`` decodes.
 
     Returns
     -------
@@ -199,6 +209,40 @@ def compute_cdr_budget(
         amount, malformed `boundary` or `region_masks`, or a nonzero anomaly source
         on the outer ring of the grid.
     """
+    plan = _plan_budget(ds, area, interior, boundary, region_masks)
+    (done,) = dask.compute(plan.terms)
+    return _finish_budget(done, plan)
+
+
+@dataclass(frozen=True)
+class _BudgetPlan:
+    """What `_finish_budget` needs besides the computed reductions."""
+
+    terms: dict[str, xr.DataArray]
+    export: dict[str, xr.DataArray] | None
+    has_regions: bool
+
+
+def _plan_budget(
+    ds: xr.Dataset,
+    area: xr.DataArray,
+    interior: dict[str, slice],
+    boundary: xr.Dataset | None,
+    region_masks: xr.Dataset | None,
+) -> _BudgetPlan:
+    """
+    Validate the budget inputs and build its reductions without computing them.
+
+    Nothing here realizes a 3-D field, so a caller can run its own checks before
+    computing `_BudgetPlan.terms` (together with its own reductions, to read each
+    field once) and passing the result to `_finish_budget`.
+
+    Raises
+    ------
+    ValueError
+        As `compute_cdr_budget`, except for the outer-ring check, which needs the
+        computed values.
+    """
     begin, end = _cdr_window_times(ds)
     like = ds["avg_end_time"]
     window = xr.DataArray(end - begin, dims=like.dims, coords=like.coords)
@@ -209,7 +253,7 @@ def compute_cdr_budget(
     ring = xr.ones_like(area, dtype=bool)
     ring[interior] = False
     fg_anom = (_scaled(ds, "FG_CO2") - _scaled(ds, "FG_ALT_CO2")).isel(interior)
-    # Reductions stay lazy until the single compute below, so each field is read once.
+    # Reductions stay lazy so the caller computes them in one pass over each field.
     terms = {"uptake": (fg_anom * area_i).sum(_DIMS_2D) * window}
     if masks is not None:
         masks_i = masks.isel(interior)
@@ -227,8 +271,19 @@ def compute_cdr_budget(
         if masks is not None:
             terms[f"region_inventory_{x}"] = xr.dot(h_anom, areas_i, dim=_DIMS_3D)
             terms[f"region_release_{x}"] = xr.dot(src_i, masks_i, dim=_DIMS_3D) * window
-    (done,) = dask.compute(terms)
+    return _BudgetPlan(terms, export, masks is not None)
 
+
+def _finish_budget(done: dict[str, xr.DataArray], plan: _BudgetPlan) -> xr.Dataset:
+    """
+    Check the computed reductions and assemble the budget dataset.
+
+    Raises
+    ------
+    ValueError
+        If the anomaly source is nonzero on the outer ring of the grid.
+    """
+    export = plan.export
     for x in TRACERS:
         if float(done[f"ring_{x}"]) != 0.0:
             raise ValueError(
@@ -274,7 +329,7 @@ def compute_cdr_budget(
             out[RESIDUAL[x]] = residual
             out[RESIDUAL_FRACTION[x]] = residual / denominator
 
-    if masks is not None:
+    if plan.has_regions:
         region_uptake = _cumulative_from_first(done["region_uptake"])
         out[REGION_UPTAKE] = region_uptake
         for x in TRACERS:
@@ -338,16 +393,31 @@ def _to_seconds(da: xr.DataArray, name: str) -> np.ndarray:
         )
     if np.issubdtype(values.dtype, np.timedelta64):
         values = values / np.timedelta64(1, "s")
-    return values.astype(float)
+    values = values.astype(float)
+    if (~np.isfinite(values) | (values == _NC_FILL_DOUBLE)).any():
+        raise ValueError(
+            f"{name} holds fill or NaN values, so its windows are unknown: the output "
+            "was written without averaging, or a record was never written. The "
+            "budget needs averaged output (for _cdr output, wrt_cdr_avg = .true. in "
+            "the ROMS namelist)."
+        )
+    return values
 
 
-def _check_contiguous(begin: np.ndarray, end: np.ndarray, label: str) -> None:
+def _check_contiguous(
+    begin: np.ndarray, end: np.ndarray, label: str, offset: int = 0
+) -> None:
+    """
+    Raise if a window begins away from the end of the one before it.
+
+    `offset` is the index of the first window given, for the message.
+    """
     gaps = np.abs(begin[1:] - end[:-1]) > _TIME_TOL_S
     if gaps.any():
         k = int(np.argmax(gaps)) + 1
         raise ValueError(
-            f"{label} windows are not contiguous: window {k} begins at {begin[k]} s "
-            f"but window {k - 1} ends at {end[k - 1]} s."
+            f"{label} windows are not contiguous: window {k + offset} begins at "
+            f"{begin[k]} s but window {k + offset - 1} ends at {end[k - 1]} s."
         )
 
 
@@ -404,16 +474,16 @@ def _export_series(
     b_end = _to_seconds(boundary["avg_end_time"], "boundary avg_end_time")
     order = np.argsort(b_begin, kind="stable")
     b_begin, b_end = b_begin[order], b_end[order]
-    _check_contiguous(b_begin, b_end, "_uscl")
 
     # The budget starts at e_0; every later _cdr record must end on a _uscl window.
     first = _first_within_tol(b_begin, end[0])
     if first is None:
         raise ValueError(
-            f"No _uscl window begins at the first _cdr window end ({end[0]} s); "
-            f"_uscl windows span {b_begin[0]} to {b_end[-1]} s."
+            f"No _uscl window begins at the first _cdr window end ({end[0]} s); the "
+            "_cdr period must be a whole multiple of the _uscl period, with a _uscl "
+            f"window beginning at the first _cdr window end. _uscl windows span {b_begin[0]} to {b_end[-1]} s."
         )
-    last = [_first_within_tol(b_end, e) for e in end[1:]]
+    last = [_first_within_tol(b_end[first:], e) for e in end[1:]]
     uncovered = [float(e) for e, j in zip(end[1:], last, strict=True) if j is None]
     if uncovered:
         raise ValueError(
@@ -421,7 +491,10 @@ def _export_series(
             "period must be a whole multiple of the _uscl period and covered by "
             f"it); _uscl windows end at {b_end[0]} to {b_end[-1]} s."
         )
-    index = np.array(last, dtype=int) - first
+    index = np.array([j for j in last if j is not None], dtype=int)
+    # Windows before the first _cdr end or after the last are not used.
+    used = first + (int(index.max()) if index.size else 0) + 1
+    _check_contiguous(b_begin[first:used], b_end[first:used], "_uscl", first)
     length = (b_end - b_begin)[first:]
 
     out: dict[str, xr.DataArray] = {}
@@ -462,11 +535,15 @@ def _region_masks(region_masks: xr.Dataset, area: xr.DataArray) -> xr.DataArray:
                 f"Mask {name!r} has dims {mask.dims} and shape {values.shape}; "
                 f"expected {area.dims} and {area.shape}."
             )
-        is_bool = values.dtype == bool
-        if not is_bool and not (
-            np.issubdtype(values.dtype, np.integer) and np.isin(values, (0, 1)).all()
-        ):
-            raise ValueError(f"Mask {name!r} must be bool or integer 0/1.")
+        numeric = (
+            values.dtype == bool
+            or np.issubdtype(values.dtype, np.integer)
+            or np.issubdtype(values.dtype, np.floating)
+        )
+        if not (numeric and np.isin(values, (0, 1)).all()):
+            raise ValueError(
+                f"Mask {name!r} must hold only 0 and 1 (bool or numeric), no NaN."
+            )
         stacked.append(values.astype(float))
     return xr.DataArray(
         np.stack(stacked),

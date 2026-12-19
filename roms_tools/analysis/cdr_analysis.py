@@ -1,10 +1,15 @@
 import logging
 import typing as t
 
+import dask
 import numpy as np
 import xarray as xr
 
-from roms_tools.analysis.cdr_budget import REQUIRED_VARS, compute_cdr_budget
+from roms_tools.analysis.cdr_budget import (
+    REQUIRED_VARS,
+    _finish_budget,
+    _plan_budget,
+)
 
 # Molar mass of CO2 (kg mol^-1), 44.0095 g mol^-1 (IUPAC-style value for conversions).
 _MOLAR_MASS_CO2_KG_PER_MOL = 44.0095e-3
@@ -72,6 +77,16 @@ def compute_cdr_metrics(
         (signed, not a new release): the sign checks are skipped and the efficiency
         variables are all-NaN, because the domain's source is not a release. Uptake
         (tonnes CO2) is computed identically for both roles.
+
+    boundary : xr.Dataset, optional
+        ``_uscl`` output, opened with ``decode_times=False``, with
+        ``ALK_add_<side>``/``DIC_add_<side>`` per open side; adds the export and
+        residual variables (see `compute_cdr_budget`).
+
+    region_masks : xr.Dataset, optional
+        Data variables are (eta_rho, xi_rho) masks: bool, or numeric holding only
+        0 and 1 (no NaN), as a netCDF integer mask with a ``_FillValue`` decodes.
+        Adds the per-region variables.
 
     Returns
     -------
@@ -154,45 +169,45 @@ def compute_cdr_metrics(
         units="s",
     )
 
-    # Validates the budget inputs before the metrics below read the fields.
-    if budget_requested:
-        ds_cdr.update(
-            compute_cdr_budget(ds, ds_cdr["area"], _INTERIOR, boundary, region_masks)
-        )
+    # The budget's validation (window times, units, boundary, masks) reads no 3-D
+    # field, so it runs before _validate_source and before the single compute below.
+    plan = (
+        _plan_budget(ds, ds_cdr["area"], _INTERIOR, boundary, region_masks)
+        if budget_requested
+        else None
+    )
 
     _validate_source(ds, source_role)
 
     # Cumulative alkalinity source
     source = (
-        (
-            (ds["ALK_source"] - ds["DIC_source"]).sum(
-                dim=["s_rho", "eta_rho", "xi_rho"]
-            )
-            * ds_cdr["window_length"]
-        )
-        .cumsum(dim="time")
-        .compute()
-    )
+        (ds["ALK_source"] - ds["DIC_source"]).sum(dim=["s_rho", "eta_rho", "xi_rho"])
+        * ds_cdr["window_length"]
+    ).cumsum(dim="time")
 
     # Cumulative flux-based uptake (Method 1)
     flux = (
-        (
-            ((ds["FG_CO2"] - ds["FG_ALT_CO2"]) * ds_cdr["area"])
-            .isel(_INTERIOR)
-            .sum(dim=["eta_rho", "xi_rho"])
-            * ds_cdr["window_length"]
-        )
-        .cumsum(dim="time")
-        .compute()
-    )
+        ((ds["FG_CO2"] - ds["FG_ALT_CO2"]) * ds_cdr["area"])
+        .isel(_INTERIOR)
+        .sum(dim=["eta_rho", "xi_rho"])
+        * ds_cdr["window_length"]
+    ).cumsum(dim="time")
 
     # DIC difference-based uptake (Method 2)
     diff_DIC = (
         ((ds["hDIC"] - ds["hDIC_ALT_CO2"]) * ds_cdr["area"])
         .isel(_INTERIOR)
         .sum(dim=["s_rho", "eta_rho", "xi_rho"])
-        .compute()
     )
+
+    # One compute for the metrics and the budget, so each field is read once.
+    metrics = {"source": source, "flux": flux, "diff_DIC": diff_DIC}
+    if plan is None:
+        (done_metrics,) = dask.compute(metrics)
+    else:
+        done_metrics, done_budget = dask.compute(metrics, plan.terms)
+        ds_cdr.update(_finish_budget(done_budget, plan))
+    source, flux, diff_DIC = (done_metrics[k] for k in ("source", "flux", "diff_DIC"))
 
     if source_role == "release":
         # Normalize by cumulative source with safe division (NaN where source=0)
