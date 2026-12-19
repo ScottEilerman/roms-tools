@@ -489,11 +489,14 @@ def test_bad_masks_raise(case, mask):
         case.run(region_masks=xr.Dataset({"bad": (dims, mask)}))
 
 
-def test_transposed_mask_raises(case):
+@pytest.mark.parametrize(
+    "shape", [(NX, NE), (NE, NX)], ids=["transposed", "swapped_dim_names"]
+)
+def test_transposed_mask_raises(case, shape):
     with pytest.raises(ValueError, match="Mask 'bad'"):
         case.run(
             region_masks=xr.Dataset(
-                {"bad": (("xi_rho", "eta_rho"), np.ones((NX, NE), bool))}
+                {"bad": (("xi_rho", "eta_rho"), np.ones(shape, bool))}
             )
         )
 
