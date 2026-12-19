@@ -572,8 +572,14 @@ def _save_nesting_info(
     output_filenames = [str(filepath)]
 
     saved = save_datasets(dataset_list, output_filenames, format=format)
-    for path in saved:
-        _add_child_size_dimensions(path, prefix, child_sizes)
+    try:
+        for path in saved:
+            _add_child_size_dimensions(path, prefix, child_sizes)
+    except BaseException:
+        # As save_datasets does: leave no file that looks finished but is not
+        for path in saved:
+            path.unlink(missing_ok=True)
+        raise
     return saved
 
 
