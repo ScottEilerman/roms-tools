@@ -1,0 +1,1 @@
+Nesting files for a child open only on its east/west (or only its north/south) sides lacked the `<prefix>_xi_rho` (or `<prefix>_eta_rho`) dimension ROMS needs to start; `make_nesting_info` now always writes both.

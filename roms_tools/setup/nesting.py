@@ -3,6 +3,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
+import netCDF4
 import numpy as np
 import xarray as xr
 from scipy.interpolate import LinearNDInterpolator, griddata, interp1d
@@ -175,6 +176,14 @@ def make_nesting_info(
         - For `rho` points: Contains mapped `xi` and `eta` indices.
         - For `u` and `v` points: Contains mapped `xi`, `eta`, and angle values.
         - Attributes include long names, output variable names, units, and output period.
+
+    Notes
+    -----
+    The saved file always defines the dimensions ``<prefix>_xi_rho`` and
+    ``<prefix>_eta_rho``, from which ROMS reads the child grid size, even when no
+    variable uses one (e.g. a child open on its east side only has no
+    ``<prefix>_xi_rho`` variable dimension). The returned dataset lacks such a
+    dimension, so a caller who writes it to file themselves will not get it.
     """
     boundaries = check_and_set_boundaries(boundaries, child_grid.ds.mask_rho)
 
@@ -198,7 +207,15 @@ def make_nesting_info(
 
     # Save the nesting file and return nesting dataset
     if filepath is not None:
-        _save_nesting_info(ds_nesting, filepath, format=format)
+        _save_nesting_info(
+            ds_nesting,
+            filepath,
+            prefix=prefix,
+            child_sizes={
+                dim: int(child_grid.ds.sizes[dim]) for dim in ("xi_rho", "eta_rho")
+            },
+            format=format,
+        )
 
     return ds_nesting
 
@@ -520,14 +537,22 @@ def _apply_child_modification(
 def _save_nesting_info(
     ds_nesting: xr.Dataset,
     filepath: str | Path,
+    prefix: str,
+    child_sizes: dict[str, int],
     format: NetCDFFormat = DEFAULT_NETCDF_FORMAT,
-) -> None:
+) -> list[Path]:
     """Save the nesting information to NetCDF files.
 
     Parameters
     ----------
+    ds_nesting : xr.Dataset
+        The nesting dataset to save.
     filepath : Union[str, Path]
         The base path and filename for the output files. The filenames will include the specified path and the `.nc` extension.
+    prefix : str
+        Prefix of the dimension names in ``ds_nesting``.
+    child_sizes : dict[str, int]
+        Lengths of the child grid's ``"xi_rho"`` and ``"eta_rho"`` dimensions.
     format : {"NETCDF4", "NETCDF3_CLASSIC", "NETCDF3_64BIT_OFFSET", "NETCDF3_64BIT_DATA"}, optional
         NetCDF file format. Defaults to ``"NETCDF4"``.
 
@@ -546,7 +571,42 @@ def _save_nesting_info(
     dataset_list = [ds_nesting]
     output_filenames = [str(filepath)]
 
-    save_datasets(dataset_list, output_filenames, format=format)
+    saved = save_datasets(dataset_list, output_filenames, format=format)
+    try:
+        for path in saved:
+            _add_child_size_dimensions(path, prefix, child_sizes)
+    except BaseException:
+        # As save_datasets does: leave no file that looks finished but is not
+        for path in saved:
+            path.unlink(missing_ok=True)
+        raise
+    return saved
+
+
+def _add_child_size_dimensions(
+    path: Path, prefix: str, child_sizes: dict[str, int]
+) -> None:
+    """Add the child grid size dimensions to a saved nesting file if missing.
+
+    xarray writes only the dimensions that some variable uses, but ROMS reads the
+    child grid size from the lengths of ``<prefix>_xi_rho`` and ``<prefix>_eta_rho``.
+    Only dimensions are added: ROMS treats every variable in the file as an extract
+    object.
+
+    Parameters
+    ----------
+    path : Path
+        The saved nesting file.
+    prefix : str
+        Prefix of the dimension names.
+    child_sizes : dict[str, int]
+        Lengths of the child grid's ``"xi_rho"`` and ``"eta_rho"`` dimensions.
+    """
+    with netCDF4.Dataset(path, "a") as nc:
+        for dim, size in child_sizes.items():
+            name = f"{prefix}_{dim}"
+            if name not in nc.dimensions:
+                nc.createDimension(name, size)
 
 
 def compute_boundary_distance(
