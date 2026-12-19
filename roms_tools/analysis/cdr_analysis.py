@@ -7,6 +7,7 @@ import xarray as xr
 
 from roms_tools.analysis.cdr_budget import (
     REQUIRED_VARS,
+    _BudgetPlan,
     _finish_budget,
     _plan_budget,
 )
@@ -28,6 +29,93 @@ _INTERIOR: t.Final[dict[str, slice]] = {
     "eta_rho": slice(1, -1),
     "xi_rho": slice(1, -1),
 }
+
+
+def check_cdr_metrics_inputs(
+    ds: xr.Dataset,
+    grid_ds: xr.Dataset,
+    source_role: SourceRole = "release",
+    boundary: xr.Dataset | None = None,
+    region_masks: xr.Dataset | None = None,
+) -> None:
+    """
+    Check the inputs of `compute_cdr_metrics` without reading any 3-D field.
+
+    Raises what `compute_cdr_metrics` raises for these inputs before it reads a
+    3-D field: the `source_role` check, the missing-variable errors and, when
+    `boundary` or `region_masks` is given, the budget's checks of window times,
+    ``_uscl`` alignment, units and masks. It does not check the release sign of
+    the sources or the outer ring, which need the 3-D fields. Use it to check
+    several lazily opened datasets before computing any of them: on dask-backed
+    data it reads no 3-D field of `ds`, only the window times, the region masks
+    and the side totals of the ``boundary`` strips, while on data already in
+    memory it also evaluates the budget's other reductions.
+
+    Parameters
+    ----------
+    ds, grid_ds, source_role, boundary, region_masks
+        As for `compute_cdr_metrics`.
+
+    Raises
+    ------
+    ValueError
+        As `compute_cdr_metrics`, before any 3-D field is read.
+    KeyError
+        As `compute_cdr_metrics`.
+    """
+    _check_inputs(ds, grid_ds, source_role, boundary, region_masks)
+
+
+def _check_inputs(
+    ds: xr.Dataset,
+    grid_ds: xr.Dataset,
+    source_role: SourceRole,
+    boundary: xr.Dataset | None,
+    region_masks: xr.Dataset | None,
+) -> tuple[xr.DataArray, _BudgetPlan | None]:
+    """
+    Run the checks that read no 3-D field; return the grid cell area and the budget.
+
+    The budget is None when neither `boundary` nor `region_masks` is given.
+    """
+    if source_role not in SOURCE_ROLES:
+        raise ValueError(
+            f"source_role must be one of {SOURCE_ROLES}, got {source_role!r}"
+        )
+
+    # Define required variables
+    ds_vars = [
+        "avg_begin_time",
+        "avg_end_time",
+        "ALK_source",
+        "DIC_source",
+        "FG_CO2",
+        "FG_ALT_CO2",
+        "hDIC",
+        "hDIC_ALT_CO2",
+    ]
+    budget_requested = boundary is not None or region_masks is not None
+    if budget_requested:
+        ds_vars += [v for v in REQUIRED_VARS if v not in ds_vars]
+    grid_vars = ["pm", "pn"]
+
+    # Check that all required variables exist
+    missing_ds = [var for var in ds_vars if var not in ds]
+    missing_grid = [var for var in grid_vars if var not in grid_ds]
+
+    if missing_ds:
+        raise KeyError(f"Missing required variables in ds: {missing_ds}")
+    if missing_grid:
+        raise KeyError(f"Missing required variables in grid_ds: {missing_grid}")
+
+    area = 1 / (grid_ds["pm"] * grid_ds["pn"])
+    area.attrs.update(long_name="Grid cell area", units="m^2")
+    plan = (
+        _plan_budget(ds, area, _INTERIOR, boundary, region_masks)
+        if budget_requested
+        else None
+    )
+    return area, plan
 
 
 def compute_cdr_metrics(
@@ -56,7 +144,8 @@ def compute_cdr_metrics(
     When `boundary` or `region_masks` is given, the interior alkalinity and DIC
     budgets are also computed (see `compute_cdr_budget`): the change in inventory
     equals release (plus air-sea uptake for DIC) minus the export through the open
-    boundaries, in mol. Without them the output is unchanged.
+    boundaries, in mol. Without them the output is unchanged. To check several
+    datasets before computing any, call `check_cdr_metrics_inputs` on each first.
 
     Parameters
     ----------
@@ -118,35 +207,7 @@ def compute_cdr_metrics(
         If required variables are missing from `ds` or `grid_ds` (including the
         budget variables when `boundary` or `region_masks` is given).
     """
-    if source_role not in SOURCE_ROLES:
-        raise ValueError(
-            f"source_role must be one of {SOURCE_ROLES}, got {source_role!r}"
-        )
-
-    # Define required variables
-    ds_vars = [
-        "avg_begin_time",
-        "avg_end_time",
-        "ALK_source",
-        "DIC_source",
-        "FG_CO2",
-        "FG_ALT_CO2",
-        "hDIC",
-        "hDIC_ALT_CO2",
-    ]
-    budget_requested = boundary is not None or region_masks is not None
-    if budget_requested:
-        ds_vars += [v for v in REQUIRED_VARS if v not in ds_vars]
-    grid_vars = ["pm", "pn"]
-
-    # Check that all required variables exist
-    missing_ds = [var for var in ds_vars if var not in ds]
-    missing_grid = [var for var in grid_vars if var not in grid_ds]
-
-    if missing_ds:
-        raise KeyError(f"Missing required variables in ds: {missing_ds}")
-    if missing_grid:
-        raise KeyError(f"Missing required variables in grid_ds: {missing_grid}")
+    area, plan = _check_inputs(ds, grid_ds, source_role, boundary, region_masks)
 
     ds_cdr = xr.Dataset()
 
@@ -155,12 +216,7 @@ def compute_cdr_metrics(
     for var_name in vars_to_copy:
         ds_cdr[var_name] = ds[var_name]
 
-    # Grid cell area
-    ds_cdr["area"] = 1 / (grid_ds["pm"] * grid_ds["pn"])
-    ds_cdr["area"].attrs.update(
-        long_name="Grid cell area",
-        units="m^2",
-    )
+    ds_cdr["area"] = area
 
     # Duration of each averaging window
     ds_cdr["window_length"] = ds["avg_end_time"] - ds["avg_begin_time"]
@@ -169,14 +225,7 @@ def compute_cdr_metrics(
         units="s",
     )
 
-    # The budget's validation (window times, units, boundary, masks) reads no 3-D
-    # field, so it runs before _validate_source and before the single compute below.
-    plan = (
-        _plan_budget(ds, ds_cdr["area"], _INTERIOR, boundary, region_masks)
-        if budget_requested
-        else None
-    )
-
+    # The checks above read no 3-D field; _validate_source does, so it follows them.
     _validate_source(ds, source_role)
 
     # Cumulative alkalinity source

@@ -364,16 +364,21 @@ def _scaled(ds: xr.Dataset, name: str) -> xr.DataArray:
     return ds[name] * _amount_to_mol(ds[name].attrs.get("units"), name)
 
 
-def _amount_to_mol(units: str | None, name: str) -> float:
+def _amount_to_mol(units: object, name: str) -> float:
     """
     Factor from the amount in `units` (``mmol``, ``meq``, ...) to mol.
 
     Raises
     ------
     ValueError
-        If `units` is missing or holds no amount, or holds two different amounts.
+        If `units` is missing, is not a string, holds no amount, or holds two
+        different amounts.
     """
-    tokens = set(_AMOUNT.findall(units.lower().replace("µ", "u"))) if units else set()
+    tokens = (
+        set(_AMOUNT.findall(units.lower().replace("µ", "u")))
+        if isinstance(units, str)
+        else set()
+    )
     if len(tokens) != 1:
         raise ValueError(
             f"Cannot read exactly one amount unit (eq, mol, with an m or u prefix) "

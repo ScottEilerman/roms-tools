@@ -7,7 +7,10 @@ import pytest
 import xarray as xr
 
 from roms_tools.analysis import cdr_budget as cb
-from roms_tools.analysis.cdr_analysis import compute_cdr_metrics
+from roms_tools.analysis.cdr_analysis import (
+    check_cdr_metrics_inputs,
+    compute_cdr_metrics,
+)
 
 NT = 5  # records, so 4 budget windows
 NS, NE, NX = 3, 6, 7
@@ -612,6 +615,13 @@ def test_uscl_gap_outside_the_used_span_is_accepted(case):
     )
     out = case.run(boundary=gap)
     xr.testing.assert_identical(out, ref)
+    # A gap after the last used window is accepted too.
+    tail = b.isel(time=[-1]).assign(
+        avg_begin_time=b["avg_begin_time"].isel(time=[-1]) + L / case.m + 50,
+        avg_end_time=b["avg_end_time"].isel(time=[-1]) + 2 * L / case.m + 50,
+    )
+    after = xr.concat([b, tail], dim="time")
+    xr.testing.assert_identical(case.run(boundary=after), ref)
     # A gap inside the used span still raises.
     inside = b.assign(
         avg_begin_time=b["avg_begin_time"].where(
@@ -628,3 +638,95 @@ def test_unsorted_uscl_records_give_the_same_export(case):
     assert (order != np.arange(order.size)).any()
     out = case.run(boundary=case.boundary.isel(time=order))
     xr.testing.assert_identical(out, ref)
+
+
+def _bad_inputs():
+    """Named (ds, boundary, region_masks, extra) cases that fail before any read."""
+    fill = cb._NC_FILL_DOUBLE
+    cases = {}
+
+    def make():
+        return Case()
+
+    c = make()
+    c.ds["avg_begin_time"] = c.ds["avg_begin_time"] * 0 + fill
+    c.ds["avg_end_time"] = c.ds["avg_end_time"] * 0 + fill
+    cases["fill"] = c
+    c = make()
+    c.ds["avg_begin_time"] = c.ds["avg_begin_time"] * 0 + np.nan
+    cases["nan"] = c
+    c = make()
+    c.boundary = c.boundary.assign(
+        avg_begin_time=c.boundary["avg_begin_time"] + 100,
+        avg_end_time=c.boundary["avg_end_time"] + 100,
+    )
+    cases["misaligned"] = c
+    c = make()
+    c.ds["hALK"].attrs["units"] = "kg"
+    cases["units"] = c
+    c = make()
+    c.boundary["DIC_add_west"].attrs["units"] = "mmol meq"
+    cases["boundary_units"] = c
+    c = make()
+    c.boundary["DIC_add_west"].attrs["units"] = 5
+    cases["boundary_units_number"] = c
+    c = make()
+    c.ds = c.ds.drop_vars("hALK_ALT_CO2")
+    cases["missing_variable"] = c
+    c = make()
+    c.grid = c.grid.drop_vars("pm")
+    cases["missing_grid"] = c
+    c = make()
+    c.extra = {"source_role": "bogus"}
+    cases["source_role"] = c
+    for label, mask in (("half", 0.5), ("nan_mask", np.nan)):
+        c = make()
+        values = np.zeros((NE, NX))
+        values[0, 0] = mask
+        c.extra = {"region_masks": xr.Dataset({"m": (("eta_rho", "xi_rho"), values)})}
+        cases[f"mask_{label}"] = c
+    c = make()
+    c.extra = {
+        "region_masks": xr.Dataset(
+            {"m": (("eta_rho", "xi_rho"), np.ones((NE, NX - 1), bool))}
+        )
+    }
+    cases["mask_shape"] = c
+    return cases
+
+
+@pytest.mark.parametrize("name", list(_bad_inputs()))
+def test_check_raises_what_compute_raises(name):
+    case = _bad_inputs()[name]
+    kwargs = {"boundary": case.boundary, **getattr(case, "extra", {})}
+    with pytest.raises((ValueError, KeyError)) as expected:
+        compute_cdr_metrics(case.ds, case.grid, **kwargs)
+    with pytest.raises(type(expected.value)) as got:
+        check_cdr_metrics_inputs(case.ds, case.grid, **kwargs)
+    assert str(got.value) == str(expected.value)
+
+
+def test_check_reads_no_3d_field_and_returns_none(case):
+    counts = {}
+    ds = case.ds.copy()
+    fields = [v for v in ds.data_vars if ds[v].ndim >= 3]
+    for v in fields:
+        counts[v] = 0
+        ds[v] = (ds[v].dims, _counted(ds[v].values, counts, v), ds[v].attrs)
+    with dask.config.set(scheduler="synchronous"):
+        result = check_cdr_metrics_inputs(
+            ds, case.grid, boundary=case.boundary, region_masks=_halves()
+        )
+    assert result is None
+    assert counts == dict.fromkeys(fields, 0)
+
+
+def test_budget_validation_runs_once_in_compute(case, monkeypatch):
+    calls = []
+    real = cb._plan_budget
+    monkeypatch.setattr(
+        "roms_tools.analysis.cdr_analysis._plan_budget",
+        lambda *a, **k: calls.append(1) or real(*a, **k),
+    )
+    case.run()
+    assert len(calls) == 1
