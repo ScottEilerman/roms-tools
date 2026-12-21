@@ -2449,15 +2449,11 @@ def latlon_to_xyz(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
     )
 
 
-def find_coastal_cells(mask: np.ndarray, interior_only: bool = False) -> np.ndarray:
-    """Identify coastal grid cells using a 4-neighbor convolution.
+def count_wet_faces(mask: np.ndarray, interior_only: bool = False) -> np.ndarray:
+    """Count the wet faces of each land cell with a 4-neighbor convolution.
 
-    A coastal cell is defined as a land cell (mask=0) that is adjacent to
-    at least one ocean cell (mask=1) in the N/S/E/W directions.
-
-    The 4-neighbor kernel counts how many of the cardinal neighbors are ocean.
-    Convolving with this kernel over the mask gives, for each cell, the number
-    of ocean neighbors. Land cells with at least one ocean neighbor are coastal.
+    A wet face of a land cell (mask=0) is a face shared with an ocean cell
+    (mask=1) in the N/S/E/W directions.
 
     Parameters
     ----------
@@ -2471,22 +2467,43 @@ def find_coastal_cells(mask: np.ndarray, interior_only: bool = False) -> np.ndar
     Returns
     -------
     np.ndarray
-        2D boolean array of the same shape, True where cells are coastal.
+        2D integer array of the same shape; 0 for ocean cells.
     """
     from scipy.ndimage import convolve
 
-    ocean = mask
+    ocean = mask.astype(int)
     if interior_only:
-        ocean = np.zeros_like(mask)
+        ocean = np.zeros_like(ocean)
         ocean[1:-1, 1:-1] = mask[1:-1, 1:-1]
 
     kernel = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]])
-    faces = convolve(ocean, kernel, mode="constant", cval=0.0)
-    coastal = (1 - mask) * (faces > 0)
+    faces = convolve(ocean, kernel, mode="constant", cval=0)
+    faces[mask != 0] = 0
     if interior_only:
-        coastal[[0, -1], :] = 0
-        coastal[:, [0, -1]] = 0
-    return coastal
+        faces[[0, -1], :] = 0
+        faces[:, [0, -1]] = 0
+    return faces
+
+
+def find_coastal_cells(mask: np.ndarray, interior_only: bool = False) -> np.ndarray:
+    """Identify coastal grid cells.
+
+    A coastal cell is defined as a land cell (mask=0) that is adjacent to
+    at least one ocean cell (mask=1) in the N/S/E/W directions.
+
+    Parameters
+    ----------
+    mask : np.ndarray
+        2D array of shape (eta_rho, xi_rho) where 1=ocean and 0=land.
+    interior_only : bool, optional
+        As in ``count_wet_faces``. Defaults to False.
+
+    Returns
+    -------
+    np.ndarray
+        2D boolean array of the same shape, True where cells are coastal.
+    """
+    return count_wet_faces(mask, interior_only=interior_only) > 0
 
 
 def build_kdtree_from_latlon(lat, lon):
@@ -3251,8 +3268,13 @@ def pop_grid_data(grid_data: dict[str, Any]) -> dict[str, Any]:
     return grid_data
 
 
-# Fields only recorded for myroms, so UCLA-ROMS YAML is unchanged
-_OMIT_IF_DEFAULT = {"convention": "ucla", "myroms_point_source": None}
+# Fields only recorded when they differ from these defaults, so that YAML written
+# without them is unchanged
+_OMIT_IF_DEFAULT = {
+    "convention": "ucla",
+    "myroms_point_source": None,
+    "spread_cells": None,
+}
 
 
 def to_dict(forcing_object, exclude: list[str] | None = None) -> dict:
