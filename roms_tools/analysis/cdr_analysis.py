@@ -246,14 +246,17 @@ def compute_cdr_metrics(
     )
     if source_role == "transfer":
         # Only the label differs: `UpscaledCDR` sums this variable over all
-        # domains, so its name and values must not depend on the role.
+        # domains, so its name and values must not depend on the role. It also
+        # copies the label into the combined dataset, where the flux variable of
+        # this name is the total, so the text says whose value it means.
         ds_cdr["cdr_carbon_uptake_from_DIC_difference"].attrs.update(
             long_name="Excess DIC, including carbon received from a child domain",
             description=(
                 "CO2-equivalent mass from the volume-integrated DIC difference; for "
                 "source_role='transfer' this is the domain's excess DIC, including "
                 "carbon received from a child domain, and not its air-sea CO2 uptake, "
-                "which is cdr_carbon_uptake_from_flux"
+                "which is the domain's own flux-based value "
+                "(cdr_carbon_uptake_from_flux in the metrics of that domain alone)"
             ),
         )
 
