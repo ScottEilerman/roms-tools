@@ -1,6 +1,7 @@
 """Tests of the `closed_areas` option of `add_mask`."""
 
 import json
+import logging
 
 import geopandas as gpd
 import numpy as np
@@ -147,6 +148,11 @@ def test_no_areas_change_nothing(two_seas, coast, close_narrow_channels):
         assert get_closed_areas(ds) is None
     assert set(without.attrs) == {"mask_shapefile", "close_narrow_channels"}
 
+    expected = np.ones((11, 21), dtype=np.int32)
+    expected[2:7, 2:7] = 0  # the island and its lake
+    expected[[0, 1, 2, 3, 4, 7, 8, 9, 10], 12] = 0  # the wall beside the strait
+    np.testing.assert_array_equal(without.mask_rho, expected)
+
 
 def test_overlapping_areas_count_each_cell_once(two_seas, open_ocean):
     """A shared cell counts for the first area, and an area whose cells an earlier one
@@ -216,6 +222,78 @@ def test_area_on_the_outermost_cells_stays_closed(two_seas, open_ocean):
     assert (ds.mask_rho == 0).sum() == _record(ds)[0][0]["cells_closed"] == 4
 
 
+def test_sea_joined_along_the_outermost_cells_warns(two_seas, open_ocean, caplog):
+    """An area that stops short of the edge of the grid leaves a link along it when
+    basins are filled. Copying the mask to the edges then removes the link.
+    """
+    line = {"name": "Line", "lon": [21.5, 22.5], "lat": [0.5, 10.5]}
+    beyond = {**line, "lat": [-0.5, 10.5]}
+
+    ds = add_mask(two_seas.copy(), shapefile=open_ocean, closed_areas=[line])
+    assert (ds.mask_rho[:, 13:] == 1).all()
+    assert _record(ds)[1] == []
+    assert "Let the areas reach beyond the edge of the grid" in caplog.text
+
+    caplog.clear()
+    ds = add_mask(two_seas.copy(), shapefile=open_ocean, closed_areas=[beyond])
+    assert (ds.mask_rho[:, 13:] == 0).all()
+    assert [basin["cells"] for basin in _record(ds)[1]] == [88]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_sea_joined_along_the_outermost_cells_by_the_coast(two_seas, tmp_path, caplog):
+    """The coastlines alone can leave such a sea. An area elsewhere does not warn."""
+    path = tmp_path / "wall.shp"
+    wall = box(21.5, 0.5, 22.5, 11)
+    gpd.GeoDataFrame(geometry=[wall], crs="EPSG:4326").to_file(path)
+    area = {"name": "Elsewhere", "lon": [12.5, 14.5], "lat": [4.5, 6.5]}
+
+    ds = add_mask(two_seas, shapefile=path, closed_areas=[area])
+
+    assert (ds.mask_rho[:, 12] == 0).all()
+    assert (ds.mask_rho[:, 13:] == 1).all()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize(
+    "closed_areas",
+    [
+        # all water
+        [{"name": "Everything", "lon": [0, 40], "lat": [-1, 11]}],
+        # all but the outermost cells, which then copy the land next to them
+        [{"name": "Interior", "lon": [10.5, 29.5], "lat": [0.5, 9.5]}],
+        # all but the lake, which would become the ocean
+        [
+            {"name": "South", "lon": [0, 40], "lat": [-1, 2]},
+            {"name": "North", "lon": [0, 40], "lat": [6, 11]},
+            {"name": "West", "lon": [0, 12], "lat": [2, 6]},
+            {"name": "East", "lon": [16, 40], "lat": [2, 6]},
+        ],
+    ],
+)
+def test_areas_that_leave_no_ocean_raise(two_seas, coast, closed_areas):
+    ds = add_mask(two_seas)
+    before = ds.copy(deep=True)
+
+    with pytest.raises(
+        ValueError, match=f"that the grid has without them: '{closed_areas[0]['name']}'"
+    ):
+        add_mask(ds, shapefile=coast, closed_areas=closed_areas)
+
+    assert ds.identical(before)
+
+
+def test_area_of_exactly_180_degrees(open_ocean):
+    """256.1 - 76.1 is slightly more than 180 in floating-point numbers."""
+    area = {"name": "Half", "lon": [76.1, 256.1], "lat": [60, 90]}
+    ds = add_mask(
+        _ds(np.arange(0.0, 360.0, 30), np.arange(40.0, 90.0, 5)),
+        shapefile=open_ocean,
+        closed_areas=[area],
+    )
+    assert _record(ds)[0][0]["cells_closed"] == 6 * 6
+
+
 def _strait(**changes):
     return {**STRAIT, **changes}
 
@@ -245,10 +323,19 @@ def _strait(**changes):
         ([_strait(lon=[21, float("nan")])], r"'Strait'\): `lon` must lie within"),
         ([_strait(lon=[21, 361])], r"'Strait'\): `lon` must lie within"),
         # reversed: running eastward, it would close nearly the whole globe
-        ([_strait(lon=[22.5, 21.5])], r"'Strait'\): `lon` must run from west to east"),
-        ([_strait(lon=[22, 22])], r"'Strait'\): `lon` must run from west to east"),
-        ([_strait(lon=[180, -180])], r"'Strait'\): `lon` must run from west to east"),
-        ([_strait(lon=[-180, 360])], r"'Strait'\): `lon` must run from west to east"),
+        ([_strait(lon=[22.5, 21.5])], r"'Strait'\): `lon` must run eastward over at"),
+        (
+            [_strait(lon=[22 + 1e-10, 22])],
+            r"'Strait'\): `lon` must run eastward over at",
+        ),
+        # meant to cross the dateline or the prime meridian
+        ([_strait(lon=[-170, 170])], r"'Strait'\): `lon` must run eastward over at"),
+        ([_strait(lon=[10, 350])], r"'Strait'\): `lon` must run eastward over at"),
+        ([_strait(lon=[22, 22])], r"'Strait'\): `lon` must run eastward over at"),
+        ([_strait(lon=[180, -180])], r"'Strait'\): `lon` must run eastward over at"),
+        # two conventions in one range
+        ([_strait(lon=[-5.3, 354.1])], r"'Strait'\): `lon` must lie within \[-180, 1"),
+        ([_strait(lon=[-10, 350])], r"'Strait'\): `lon` must lie within \[-180, 1"),
     ],
 )
 def test_malformed_areas_raise(two_seas, coast, closed_areas, message):

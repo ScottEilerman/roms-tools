@@ -9,6 +9,7 @@ import netCDF4
 import numpy as np
 import pytest
 import xarray as xr
+from scipy.ndimage import label
 from shapely.geometry import box
 
 from conftest import calculate_file_hash
@@ -786,7 +787,7 @@ class TestClosedAreasOfChild:
         ds = wrap_longitudes(ds, straddle=True)
         return int(ds.mask_rho.where(ds.lon_rho > lon, 0).sum())
 
-    def test_parent_does_not_reopen_them(self, grids):
+    def test_parent_does_not_reopen_them(self, grids, caplog):
         parent, child_kwargs = grids
         child = Grid(**child_kwargs, closed_areas=[self.strait])
         assert child.ds.mask_rho[0].any(), "the southern edge must be open"
@@ -803,6 +804,7 @@ class TestClosedAreasOfChild:
 
         aligned = align_grids(parent, child)
 
+        assert "of the parent grid" not in caplog.text
         assert aligned.ds.mask_rho[0].any()
         assert self._n_wet_east_of(-19.5, aligned.ds) == 0
         assert aligned.closed_areas == [self.strait]
@@ -817,8 +819,55 @@ class TestClosedAreasOfChild:
         xr.testing.assert_identical(from_yaml.ds, child.ds)
         assert from_yaml.closed_areas == child.closed_areas
 
-    def test_areas_of_the_parent_do_not_apply(self, grids):
-        """They are kept in the child's YAML, for the parent only."""
+    def test_parent_that_cannot_be_recorded_leaves_the_child_alone(
+        self, grids, tmp_path
+    ):
+        """The YAML of a parent from another tool holds only its file name."""
+        parent, child_kwargs = grids
+        ds = parent.ds.copy()
+        del ds.attrs["size_x"]
+        ds.to_netcdf(tmp_path / "parent.nc")
+        parent = Grid(filename=tmp_path / "parent.nc")
+        parent.update_mask(
+            mask_shapefile=child_kwargs["mask_shapefile"],
+            closed_areas=[{"name": "Bay", "lon": [-22, -21], "lat": [1, 2]}],
+        )
+        child = Grid(**child_kwargs)
+        before = child.ds.copy(deep=True)
+
+        with pytest.raises(ValueError, match="Save the grid with `save`"):
+            align_grids(parent, child)
+
+        xr.testing.assert_identical(child.ds, before)
+
+    def test_separate_water_of_the_child_stays(self):
+        """Only water that the child's own mask has as land is dropped, even if the
+        blend splits the child's water in two.
+        """
+        lon, lat = np.meshgrid(np.arange(100.0), np.arange(100.0))
+        dims = ("eta_rho", "xi_rho")
+        child_ds = xr.Dataset(
+            {"mask_rho": (dims, np.ones((100, 100), dtype="int32"))},
+            coords={"lon_rho": (dims, lon), "lat_rho": (dims, lat)},
+        )
+        child_ds["mask_rho"][3:, 50] = 0  # joined only along the southern edge
+        parent_ds = child_ds.copy(deep=True)
+        parent_ds["mask_rho"][:, 50] = 0
+        areas = [{"name": "Point", "lon": [19.5, 20.5], "lat": [49.5, 50.5]}]
+
+        without = modify_child_mask(parent_ds, child_ds.copy()).mask_rho
+        mask = modify_child_mask(
+            parent_ds, child_ds.copy(), closed_areas=areas
+        ).mask_rho
+
+        assert label(without)[1] == 2
+        without[50, 20] = 0
+        xr.testing.assert_equal(mask, without)
+
+    def test_areas_of_the_parent_do_not_apply(self, grids, caplog):
+        """They are kept in the child's YAML, for the parent only, and a warning tells
+        that the child has water there.
+        """
         _, child_kwargs = grids
         parent = Grid(
             nx=40,
@@ -833,9 +882,18 @@ class TestClosedAreasOfChild:
         )
         child = align_grids(parent, Grid(**child_kwargs))
 
+        assert (
+            "has water in these `closed_areas` of the parent grid: 'Strait'"
+            in caplog.text
+        )
         assert child.closed_areas is None
         assert child.parent_info["closed_areas"] == parent.closed_areas
         assert self._n_wet_east_of(-19.45, child.ds) > 100
+
+        # no warning if the child closes the strait too
+        caplog.clear()
+        align_grids(parent, Grid(**child_kwargs, closed_areas=[self.strait]))
+        assert "of the parent grid" not in caplog.text
 
 
 class TestNesting:

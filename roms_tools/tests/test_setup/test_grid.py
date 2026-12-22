@@ -1151,7 +1151,7 @@ def test_closed_areas_record_survives_netcdf(grid_with_closed_areas, tmp_path, f
 
 
 def test_closed_areas_in_yaml(tmp_path):
-    """The YAML holds the option as given, and only if something is closed."""
+    """The YAML holds the option, and only if something is closed."""
     path = tmp_path / "grid.yaml"
 
     Grid(**CLOSED_AREAS_GRID, closed_areas=[GIBRALTAR]).to_yaml(path)
@@ -1186,6 +1186,10 @@ def test_update_mask_keeps_replaces_and_removes_closed_areas():
 
     # a list replaces them
     grid.update_mask(closed_areas=[bay])
+    xr.testing.assert_identical(
+        grid.ds.mask_coarse,
+        Grid(**CLOSED_AREAS_GRID, closed_areas=[bay]).ds.mask_coarse,
+    )
     assert grid.closed_areas == [bay]
     assert "Gibraltar" not in grid.ds.attrs["closed_areas"]
     assert grid.ds.attrs["closed_areas_filled_basins"] == "[]"
@@ -1194,7 +1198,7 @@ def test_update_mask_keeps_replaces_and_removes_closed_areas():
     grid.update_mask(closed_areas=[])
     assert grid.closed_areas is None
     assert grid.ds.attrs == without.ds.attrs
-    for name in ("mask_rho", "mask_u", "mask_v"):
+    for name in ("mask_rho", "mask_u", "mask_v", "mask_coarse"):
         xr.testing.assert_identical(grid.ds[name], without.ds[name])
 
 
@@ -1218,6 +1222,39 @@ def test_closed_areas_with_filename_raises(grid_with_closed_areas, tmp_path):
 
     with pytest.raises(ValueError, match="cannot be combined with `filename`"):
         Grid(filename=path, closed_areas=[GIBRALTAR])
+
+    # an empty list asks for nothing
+    loaded = Grid(filename=path, closed_areas=[])
+    assert loaded.closed_areas == grid_with_closed_areas.closed_areas
+
+
+def test_closed_areas_of_an_external_grid_file_in_yaml(tmp_path):
+    """The YAML of a grid from another tool holds only its file name, so it cannot hold
+    areas that were closed after loading the file.
+    """
+    external = tmp_path / "external.nc"
+    ds = Grid(**CLOSED_AREAS_GRID).ds.copy()
+    del ds.attrs["size_x"]
+    ds.to_netcdf(external)
+    grid = Grid(filename=external)
+    grid.to_yaml(tmp_path / "external.yaml")
+
+    grid.update_mask(closed_areas=[GIBRALTAR])
+    with pytest.raises(ValueError, match="Save the grid with `save`"):
+        grid.to_yaml(tmp_path / "closed.yaml")
+
+    # as the message says
+    grid.save(tmp_path / "closed.nc")
+    saved = Grid(filename=tmp_path / "closed.nc")
+    saved.to_yaml(tmp_path / "closed.yaml")
+    from_yaml = Grid.from_yaml(tmp_path / "closed.yaml")
+    assert from_yaml.closed_areas == [GIBRALTAR]
+    xr.testing.assert_equal(from_yaml.ds.mask_rho, grid.ds.mask_rho)
+
+    # opening them again is lost in the same way
+    saved.update_mask(closed_areas=[])
+    with pytest.raises(ValueError, match="Save the grid with `save`"):
+        saved.to_yaml(tmp_path / "opened.yaml")
 
 
 def test_add_mask_shapefile_without_land_in_domain(tmp_path):
