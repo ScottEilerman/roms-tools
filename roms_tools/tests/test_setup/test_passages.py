@@ -352,6 +352,18 @@ def test_longitudes_in_either_convention(lon_west, shift):
     )
 
 
+def test_chain_in_open_water_follows_the_line():
+    """Not only any shortest path, such as along eta_rho and then along xi_rho."""
+    ds = _ds(np.ones((30, 60), dtype=bool))
+    passage = _passage([(5, 5), (25, 50)], least_depth=50)
+    (chain,) = trace_passages(ds, check_passages([passage], HMIN))
+
+    eta, xi = (chain - chain[0]).T
+    assert len(chain) == 1 + 20 + 45
+    distance = np.abs(45 * eta - 20 * xi) / np.hypot(45, 20)
+    assert distance.max() < 0.75
+
+
 def test_long_line_on_a_fine_grid():
     """30 degrees between two points, on cells of 0.02 degrees."""
     wet = np.ones((21, 1510), dtype=bool)
@@ -368,6 +380,7 @@ def test_deep_wide_passage():
     """The cross-section in m2 is beyond the 32-bit integers of the solver."""
     wet = _strait(slice(6, 14))
     h = np.full(wet.shape, 5000.0)
+    h[:, 20] = 4500
     ds = _ds(wet, width=1e5)
     # keep the distances in grid spacings: the cells are 100 km wide
     ds = ds.assign_coords(
@@ -384,7 +397,20 @@ def test_deep_wide_passage():
     assert entry["largest_deepening_m"] == 0
     assert entry["deepened_lon"] is entry["deepened_lat"] is None
     assert entry["cells_across"] == 8
-    assert entry["cross_section_after_km2"] == pytest.approx(8 * 5 * 100)
+    assert entry["cross_section_after_km2"] == pytest.approx(8 * 4.5 * 100)
+
+
+def test_passage_much_deeper_than_its_ends():
+    """One cell in the middle has a larger section than all cells round an end."""
+    wet = _strait(10, n_xi=80, columns=slice(20, 60))
+    from_mouth = np.minimum(np.arange(80) - 19, 60 - np.arange(80)).clip(min=0)
+    h = np.broadcast_to(np.minimum(60 * 1.4**from_mouth, 5000), wet.shape)
+    passage = _passage([(10, 8), (10, 71)], least_depth=60)
+    (entry,) = _deepen(_ds(wet), h, passage)[2]
+
+    assert entry["cells_across"] == 1
+    # the only cell beside the mouth of the strait is shallower than the strait
+    assert entry["cross_section_after_km2"] == pytest.approx(60 * WIDTH / 1e6)
 
 
 class TestCouldNotEvaluate:
@@ -464,6 +490,16 @@ class TestCouldNotEvaluate:
         assert entry["cells_across"] == COULD_NOT_EVALUATE
         area = (2 * WINDOW_CELLS + 1) * 6 * WIDTH / 1e6
         assert entry["cross_section_after_km2"] == pytest.approx(area)
+
+    def test_second_channel_only_partly_in_the_window(self):
+        """Behind an island, the window ends in the middle of a second channel."""
+        wet = _strait(slice(9, 12), n_eta=60)
+        entry = self._entry(wet, [(10, 5), (10, 34)])
+        assert entry["cells_across"] == 3
+        wet[10 + WINDOW_CELLS - 1 : 10 + WINDOW_CELLS + 5] = True
+        entry = self._entry(wet, [(10, 5), (10, 34)])
+        for key in self.CUTS:
+            assert entry[key] == COULD_NOT_EVALUATE
 
     @pytest.mark.parametrize("xi_end", [20, 22, 24, 25, 34])
     def test_end_beside_the_narrows(self, xi_end):
