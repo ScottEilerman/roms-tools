@@ -78,7 +78,9 @@ class ROMSOutput(ROMSDataset):
           - Uptake efficiency computed from flux differences and DIC differences
             (all-NaN for a ``"transfer"`` domain)
           - Total carbon uptake from the same flux and DIC constructions (not
-            normalized by the alkalinity/DIC source)
+            normalized by the alkalinity/DIC source). For a ``"transfer"`` domain
+            the DIC construction is the domain's excess DIC, including carbon
+            received from the child, and the flux construction is its air-sea uptake
           - Cumulative source (``cdr_cumulative_source``)
         """
         if not hasattr(self, "ds_cdr"):

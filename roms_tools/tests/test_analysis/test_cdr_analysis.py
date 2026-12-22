@@ -356,6 +356,41 @@ def test_transfer_role(transfer_ds, minimal_ds, minimal_grid_ds):
     )
 
 
+def test_transfer_role_labels_dic_difference_as_excess_dic(
+    transfer_ds, minimal_ds, minimal_grid_ds
+):
+    var = "cdr_carbon_uptake_from_DIC_difference"
+    transfer = compute_cdr_metrics(
+        transfer_ds, minimal_grid_ds, source_role="transfer"
+    )[var]
+    release = compute_cdr_metrics(minimal_ds, minimal_grid_ds)[var]
+
+    assert transfer.attrs["long_name"] == (
+        "Excess DIC, including carbon received from a child domain"
+    )
+    assert "not its air-sea CO2 uptake" in transfer.attrs["description"]
+    assert "cdr_carbon_uptake_from_flux" in transfer.attrs["description"]
+    # Only the label depends on the role.
+    assert {k for k in transfer.attrs if transfer.attrs[k] != release.attrs[k]} == {
+        "long_name",
+        "description",
+    }
+    assert transfer.attrs.keys() == release.attrs.keys()
+    xr.testing.assert_equal(transfer, release)
+
+
+def test_release_role_dic_difference_label(minimal_ds, minimal_grid_ds):
+    ds_cdr = compute_cdr_metrics(minimal_ds, minimal_grid_ds)
+
+    attrs = dict(ds_cdr["cdr_carbon_uptake_from_DIC_difference"].attrs)
+    del attrs["tonnes_co2_per_native_unit"]
+    assert attrs == {
+        "long_name": "CDR carbon uptake (from DIC differences)",
+        "units": "tonnes CO2",
+        "description": "CO2-equivalent mass from the volume-integrated DIC difference",
+    }
+
+
 def test_release_role_rejects_transfer_signs(transfer_ds, minimal_grid_ds):
     with pytest.raises(ValueError, match="release constraints"):
         compute_cdr_metrics(transfer_ds, minimal_grid_ds, source_role="release")
