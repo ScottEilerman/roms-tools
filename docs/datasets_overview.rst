@@ -410,6 +410,7 @@ companion physics object (``physics_forcing``; the ``InitialConditions`` /
 
   The corners are ``[longitude, latitude]`` in order around the polygon, in any longitude
   convention, and each edge runs the shorter way round, so a polygon can cross the dateline.
+  A polygon wider than 180 degrees therefore needs corners in between on its long edges.
   The edges belong to it. Whether a longitude suits a sea is for you to test against
   observations: the example only shows the syntax.
 

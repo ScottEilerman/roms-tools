@@ -19,6 +19,7 @@ import itertools
 import json
 import os
 import sys
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -2268,6 +2269,14 @@ def _in_north_sea(lon, lat) -> np.ndarray:
         ({"polygon": [[361, 0], [1, 0], [1, 1]]}, "corner's longitude must be"),
         ({"polygon": [[0, 0], [180, 0], [90, 9]]}, "spans 180 degrees"),
         ({"polygon": [[0, 70], [120, 70], [240, 70]]}, "around a pole"),
+        ({"polygon": [[0, 0], [9, 0], [0, 9], [9, 9]]}, "edges of 'polygon' cross"),
+        (
+            {
+                "polygon": [[x % 360, 0] for x in range(0, 421, 60)]
+                + [[x % 360, 9] for x in range(420, -1, -60)]
+            },
+            "spans 360 degrees of longitude or more",
+        ),
         ({"longitude": 400}, "'longitude' must be a number within"),
         ({"longitude": float("nan")}, "'longitude' must be a number within"),
         ({"longitude": True}, "'longitude' must be a number within"),
@@ -2289,6 +2298,46 @@ def test_a_region_needs_every_key(key):
     region = {k: v for k, v in _NORTH_SEA.items() if k != key}
     with pytest.raises(ValueError, match=f"lacks {key}"):
         check_esper_regions([region])
+
+
+@pytest.mark.parametrize("key", ["region", "esper_regions", "Regions"])
+def test_a_misspelled_regions_key_is_refused(key):
+    with pytest.raises(ValueError, match=f"Unknown key.*: {key}. The key is 'regions'"):
+        validate_esper_source({"name": "ESPER", key: [_NORTH_SEA]})
+
+
+def test_edges_that_touch_do_not_cross():
+    """A closing corner, a corner given twice, a corner on an edge and a notch that
+    reaches the other side are all in order around the polygon.
+    """
+    corners = [[0, 0], [5, 0], [9, 0], [9, 9], [9, 9], [6, 9], [5, 0], [4, 9], [0, 9]]
+    checked = check_esper_regions([{**_NORTH_SEA, "polygon": [*corners, [0, 0]]}])
+    np.testing.assert_array_equal(
+        _in_polygon(np.array([1, 5, 8]), np.array([5, 5, 5]), checked[0]["polygon"]),
+        [True, False, True],
+    )
+
+
+def test_a_notch_that_reaches_a_slanted_edge_does_not_cross_it():
+    """The tip lies on the edge only to within rounding."""
+    for t in np.arange(0.1, 0.9, 0.01):
+        tip = [100.1 + 7.7 * t, 10.3 + 3.1 * t]
+        beyond = [tip[0], tip[1] - 1e-6]
+        for corner, crosses in ((tip, False), (beyond, True)):
+            polygon = [
+                [100.1, 10.3],
+                [107.8, 13.4],
+                [107.8, 20.0],
+                corner,
+                [100.1, 20.0],
+            ]
+            region = {**_NORTH_SEA, "polygon": polygon}
+            with (
+                pytest.raises(ValueError, match="edges of 'polygon' cross")
+                if crosses
+                else nullcontext()
+            ):
+                check_esper_regions([region])
 
 
 def test_regions_need_different_names():
@@ -2330,6 +2379,15 @@ def test_a_polygon_across_the_dateline_in_any_longitude_convention(corners, shif
     lat = np.full(lon.shape, 20.0)
     np.testing.assert_array_equal(_in_polygon(lon + shift, lat, corners), inside)
     assert not _in_polygon(lon + shift, lat + 10.1, corners).any()
+
+
+def test_a_point_on_an_edge_is_inside_in_any_longitude_convention():
+    """The rounding of ``lon + 360`` does not move a point off a polygon's edge."""
+    west = np.arange(-179.9, -1, 0.7)
+    for lon in west:
+        for corner, point in ((lon, lon + 360), (lon + 360, lon)):
+            corners = [[corner, 0], [corner + 7.7, 0], [corner + 7.7, 9], [corner, 9]]
+            assert _in_polygon(np.array([point]), np.array([5.0]), corners).all()
 
 
 def test_a_concave_polygon_and_its_edges():
@@ -2602,8 +2660,9 @@ def test_regions_stay_lazy_and_keep_the_chunks(monkeypatch):
         xr.testing.assert_identical(lazy[name].compute(), eager[name])
 
 
-def test_each_estimate_records_the_regions(monkeypatch):
-    _stand_in_pyesper(monkeypatch, _FakeConditioning())
+@pytest.mark.parametrize("conditioning", [None, _FakeConditioning()])
+def test_each_estimate_records_the_regions(monkeypatch, conditioning):
+    _stand_in_pyesper(monkeypatch, conditioning)
     out = estimate_bgc_fields(
         *_points(),
         source={"name": "ESPER", "regions": [_NORTH_SEA]},
@@ -2614,7 +2673,9 @@ def test_each_estimate_records_the_regions(monkeypatch):
         note = da.attrs["esper_regions_note"]
         assert "as if the point were at that region's longitude" in note
         assert ("anthropogenic carbon" in note) == (name == "DIC")
-        assert "31-34 PSU" in da.attrs["esper_salinity_conditioning"]
+        conditioned = conditioning is not None
+        assert ("the salinity conditioning and the temperature" in note) == conditioned
+        assert ("esper_salinity_conditioning" in da.attrs) == conditioned
 
 
 @needs_pyesper
@@ -2694,6 +2755,31 @@ def test_regions_only_change_the_points_inside_with_pyesper(method, woa_salinity
     assert (moved["ALK"] != plain["ALK"])[inside].all()
 
 
+@pytest.fixture
+def one_physics(monkeypatch):
+    """Let every wrapper built in a test reuse the physics of the first.
+
+    Two builds of the boundary physics on ``_small_grid`` are not always equal: now and
+    then a cell is 0 in one of them. A test with this fixture says nothing about physics.
+    """
+
+    def reuse(cls):
+        build, first = cls.__post_init__, {}
+
+        def post_init(self):
+            if self.type != "physics":
+                return build(self)
+            if not first:
+                build(self)
+                first.update(vars(self))
+            vars(self).update(first, ds=first["ds"].copy())
+
+        monkeypatch.setattr(cls, "__post_init__", post_init)
+
+    reuse(InitialConditionsSource)
+    reuse(BoundaryForcingSource)
+
+
 def _wrapper_with_regions(kind: str, regions, groom=False):
     """An ESPER InitialConditions or BoundaryForcing on ``_small_grid``."""
     source = {"name": "ESPER", "salinity_conditioning": {"woa_salinity_path": "x/y.nc"}}
@@ -2719,9 +2805,10 @@ def _wrapper_with_regions(kind: str, regions, groom=False):
 
 @pytest.mark.parametrize("kind", ["ic", "bf"])
 @pytest.mark.parametrize("groom", [True, False])
-def test_regions_through_the_wrappers(monkeypatch, tmp_path, kind, groom):
+def test_regions_through_the_wrappers(monkeypatch, one_physics, tmp_path, kind, groom):
     """The saved files change inside the region only, in every tracer ESPER supplies and
-    in the ALT_CO2 copies alike, and their variables record it.
+    in the ALT_CO2 copies alike. Those record it; the tracers filled with a constant
+    do not.
     """
     _stand_in_pyesper(monkeypatch, _FakeConditioning())
     plain = _wrapper_with_regions(kind, None, groom)
@@ -2762,6 +2849,10 @@ def test_regions_through_the_wrappers(monkeypatch, tmp_path, kind, groom):
             np.testing.assert_array_equal(
                 after[name + suffix], after[f"{name}_ALT_CO2{suffix}"]
             )
+        constant = after["DOC" + suffix]
+        assert float(constant.min()) == float(constant.max())
+        assert {"long_name", "units"} <= set(constant.attrs)
+        assert not [key for key in constant.attrs if key.startswith("esper_")]
 
 
 def test_initial_and_boundary_data_agree_on_the_edge(monkeypatch):
@@ -2812,9 +2903,9 @@ def test_a_bgc_source_checks_its_regions_against_the_grid(monkeypatch, cls):
 
 
 @pytest.mark.parametrize("kind", ["ic", "bf"])
-def test_regions_survive_yaml_round_trips(monkeypatch, tmp_path, kind):
+def test_regions_survive_yaml_round_trips(monkeypatch, one_physics, tmp_path, kind):
     """Tuples and NumPy numbers are written as plain YAML, a name that looks like a path
-    stays text, and the YAML regenerates the same data.
+    stays text, and from the same physics the YAML regenerates the same BGC data.
     """
     _stand_in_pyesper(monkeypatch, _FakeConditioning())
     region = {

@@ -162,8 +162,8 @@ _REGION_KEYS = ("name", "polygon", "longitude")
 _REGIONS_NOTE = (
     "inside the polygons in esper_regions (corners as [longitude, latitude]), PyESPER "
     "was evaluated as if the point were at that region's longitude, which sets its "
-    "choice of coefficients and its longitude predictor; the salinity conditioning and "
-    "the temperature and density conversions used the point's own position"
+    "choice of coefficients and its longitude predictor; {others} used the point's own "
+    "position"
 )
 _REGIONS_NOTE_DIC = (
     "; PyESPER's anthropogenic carbon term, looked up on a map, was also taken at that "
@@ -354,6 +354,13 @@ def validate_esper_source(source: dict) -> None:
             "Grooming is no longer a key of the ESPER source: pass groom=True/False "
             "(and optionally groom_settings) to InitialConditions or BoundaryForcing."
         )
+    if misspelled := [
+        str(key) for key in source if "region" in str(key).lower() and key != "regions"
+    ]:
+        raise ValueError(
+            f"Unknown key of the ESPER source: {', '.join(misspelled)}. The key is "
+            "'regions'."
+        )
     check_esper_regions(source.get("regions"))
     _ensure_pyesper(source.get("path"))
     _salinity_conditioning(source)
@@ -430,7 +437,11 @@ def check_esper_regions(regions: Any) -> list[dict[str, Any]]:
                 ),
             }
         )
-        _unwrapped_polygon(corners, where)
+        if _crosses_itself(_unwrapped_polygon(corners, where)[0]):
+            raise ValueError(
+                f"{where}: the edges of 'polygon' cross each other. List the corners in "
+                "order around it."
+            )
     return checked
 
 
@@ -477,6 +488,20 @@ def _unwrapped_polygon(
         raise ValueError(f"{where}: 'polygon' spans 360 degrees of longitude or more.")
     middle = float((unwrapped.min() + unwrapped.max()) / 2)
     return np.column_stack([np.round(unwrapped - middle, 9), lat]), middle
+
+
+def _crosses_itself(polygon: np.ndarray) -> bool:
+    """Return whether two edges of a polygon cross, as when its corners are out of order.
+
+    Edges that only touch, to 1e-9 degrees as in :func:`_in_polygon`, do not count.
+    """
+    x, y = polygon.T
+    dx, dy = np.roll(x, -1) - x, np.roll(y, -1) - y
+    # On which side of the line through edge i (row) corner j (column) lies
+    side = dx[:, None] * (y - y[:, None]) - dy[:, None] * (x - x[:, None])
+    side[np.abs(side) <= 1e-9 * np.hypot(dx, dy)[:, None]] = 0.0
+    splits = side * np.roll(side, -1, axis=1) < 0
+    return bool((splits & splits.T).any())
 
 
 def _in_polygon(
@@ -927,7 +952,10 @@ def estimate_bgc_fields(
                 )
         if regions:
             da.attrs["esper_regions"] = json.dumps(regions)
-            da.attrs["esper_regions_note"] = _REGIONS_NOTE + (
+            others = "the temperature and density conversions"
+            if conditioning is not None:
+                others = f"the salinity conditioning and {others}"
+            da.attrs["esper_regions_note"] = _REGIONS_NOTE.format(others=others) + (
                 _REGIONS_NOTE_DIC if roms_name == "DIC" else ""
             )
         out[roms_name] = da
