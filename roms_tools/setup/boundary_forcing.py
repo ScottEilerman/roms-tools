@@ -1166,9 +1166,13 @@ class BoundaryForcingSource:
                         "non-empty 'constants' mapping."
                     )
             elif name == "ESPER":
-                from roms_tools.setup.esper import validate_esper_source
+                from roms_tools.setup.esper import (
+                    check_esper_regions_on_grid,
+                    validate_esper_source,
+                )
 
                 validate_esper_source(self.source)
+                check_esper_regions_on_grid(self.source, self.grid)
                 if self.physics_forcing is None:
                     raise ValueError(
                         "An ESPER BGC BoundaryForcingSource requires `physics_forcing` (a "
@@ -2071,7 +2075,7 @@ class BoundaryForcing:
                     "(e.g. `bgc_model=rt.BGCMarbl`)."
                 )
             validate_bgc_model(self.bgc_model)
-            preflight_esper_sources(bgc_sources)
+            preflight_esper_sources(bgc_sources, self.grid)
         # Normalized here too (the sources do the same) so this wrapper's own
         # `to_yaml` writes a builtin float.
         self.bottom_fill_blend_m = validate_bottom_fill_blend_m(

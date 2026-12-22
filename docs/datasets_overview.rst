@@ -390,6 +390,38 @@ companion physics object (``physics_forcing``; the ``InitialConditions`` /
   ``woa23_decav_s00_01.nc`` from NCEI; PyESPER does not download it, but
   :func:`roms_tools.datasets.download.download_woa23_bgc` (``variables=["salt_bgc"]``)
   fetches exactly this file into ``pooch.os_cache("roms-tools") / "WOA23"``.
+- ``regions``: a list of named polygons in which ESPER is evaluated as if the points lay at
+  another longitude. ESPER chooses between two sets of coefficients, one for the Atlantic,
+  the Mediterranean and the Arctic and one for the other oceans, by longitude and latitude
+  alone, and can pick the wrong one in a marginal sea. For example:
+
+  .. code-block:: python
+
+     source = {
+         "name": "ESPER",
+         "regions": [
+             {
+                 "name": "Hudson Bay",
+                 "polygon": [[-95, 51], [-76, 51], [-76, 64], [-95, 64]],
+                 "longitude": -50,
+             }
+         ],
+     }
+
+  The corners are ``[longitude, latitude]`` in order around the polygon, in any longitude
+  convention, and each edge runs the shorter way round, so a polygon can cross the dateline.
+  The edges belong to it. Whether a longitude suits a sea is for you to test against
+  observations: the example only shows the syntax.
+
+  Inside a polygon, ``longitude`` sets the choice of coefficients and ESPER's longitude
+  predictor, and for DIC also the place where ESPER looks up its anthropogenic carbon
+  term. The salinity conditioning and the temperature and density conversions keep the
+  points' own position. The estimates outside every polygon do not change. The option applies
+  to every tracer the source supplies, and to the ``ALK_ALT_CO2`` and ``DIC_ALT_CO2`` copies.
+  A polygon without a water cell of the grid, or two that share one, raise an error.
+
+  Give ``InitialConditions`` and ``BoundaryForcing`` the same ``regions``: if a polygon reaches
+  an open boundary, they disagree there otherwise.
 
 Estimates are converted to mmol m⁻³ like the gridded sources and clamped at a per-variable
 floor (``roms_tools.setup.esper.ESPER_FLOORS``), with or without salinity conditioning:
@@ -399,7 +431,8 @@ MARBL's O2 consumption is off and denitrification fully on, so its biology canno
 oxygen lower, and lower values in the inputs change no rate, only the O2 inventory (the
 WOA23 climatology sits at 3-10 there on the boundaries measured, 12 km Indo-Pacific and
 California Current). The output variables record what was applied in their
-``esper_salinity_conditioning`` and ``esper_floor`` attributes.
+``esper_salinity_conditioning``, ``esper_regions`` (the regions as JSON),
+``esper_regions_note`` and ``esper_floor`` attributes.
 
 ``InitialConditions`` and ``BoundaryForcing`` groom the ESPER-derived tracers by default
 (``groom=True``; pass ``groom=False`` for the raw estimates). Grooming flags values
@@ -415,7 +448,9 @@ output (apart from the oxygen floor, which is now 5.0).
 :func:`~roms_tools.bgc_check` reports what is flagged, in these objects or any file.
 Grooming compares each cell with its neighbours, so errors shared by a whole region, such
 as wrong temperature and salinity along a stretch of boundary, are best fixed upstream in
-the physics.
+the physics. For the same reason, a flagged cell near the edge of one of the source's
+``regions`` can be refilled from water on the other side, so with grooming on, ``regions`` can
+also change a flagged cell outside every polygon.
 
 Where an oxygen profile reaches the 5.0 floor it meets it at a sharp corner, which the
 model's advection can overshoot, for example to oxygen below 5.0 at the edge of an
