@@ -896,6 +896,58 @@ class TestClosedAreasOfChild:
         assert "of the parent grid" not in caplog.text
 
 
+class TestPassagesOfChild:
+    """Matching a child grid to its parent keeps the record of its passages true."""
+
+    passage = {  # noqa: RUF012
+        "name": "Strait",
+        "points": [[-7.2, 35.9], [-5.6, 35.95], [-3.3, 35.95]],
+        "least_depth": 90.0,
+    }
+
+    @pytest.fixture()
+    def parent(self):
+        return Grid(
+            nx=50, ny=30, size_x=2500, size_y=1500, center_lon=-6, center_lat=36, N=3
+        )
+
+    def _child(self, size_x):
+        return Grid(
+            nx=round(size_x / 25),
+            ny=20,
+            size_x=size_x,
+            size_y=500,
+            center_lon=-6.5,
+            center_lat=36,
+            N=3,
+            passages=[self.passage],
+        )
+
+    def test_passage_far_from_the_edges(self, parent):
+        child = self._child(size_x=1500)
+        before = child.ds.copy(deep=True)
+
+        only_west = {"south": False, "east": False, "north": False, "west": True}
+        aligned = align_grids(parent, child, boundaries=only_west)
+
+        assert (aligned.ds.h != before.h).any()
+        assert aligned.passages == [self.passage]
+        assert aligned.ds.attrs["passages"] == before.attrs["passages"]
+        xr.testing.assert_identical(aligned.ds.h_added, before.h_added)
+        in_chain = before.h_added.values > 0
+        assert (aligned.ds.h.values == before.h.values)[in_chain].all()
+
+    def test_passage_near_an_edge(self, parent):
+        child = self._child(size_x=700)
+        before = child.ds.copy(deep=True)
+
+        with pytest.raises(ValueError, match="Matching the child.*'Strait'"):
+            align_grids(parent, child)
+
+        xr.testing.assert_identical(child.ds, before)
+        assert child.parent_info is None
+
+
 class TestNesting:
     @pytest.mark.parametrize(
         "include_bgc, include_pressure_fluxes, expected_r_vars, expected_u_vars, expected_v_vars",
