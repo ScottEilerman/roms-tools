@@ -16,10 +16,13 @@ message stub the import out instead, so they run bare.
 import copy
 import importlib.util
 import itertools
+import json
 import os
 import sys
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import dask
 import dask.array
@@ -42,12 +45,16 @@ from roms_tools.setup.esper import (
     ESPER_FLOORS,
     ESPER_SUPPORTED_VARS,
     _decimal_year,
+    _in_polygon,
     _pyesper_chunk_plan,
     _pyesper_point_budget,
+    check_esper_regions,
+    check_esper_regions_on_grid,
     estimate_bgc_fields,
     validate_esper_source,
 )
 from roms_tools.setup.utils import apply_chunk_plan as _apply_chunk_plan
+from roms_tools.setup.utils import compute_in_situ_density, in_situ_temperature
 from roms_tools.setup.utils import time_dim_of as _time_dim
 
 _PYESPER_PATH = os.environ.get("ROMS_TOOLS_PYESPER_PATH")
@@ -1595,7 +1602,8 @@ class TestWrappersPreflightPyESPER:
         from roms_tools.setup.utils import preflight_esper_sources
 
         preflight_esper_sources(
-            [{"source": {"name": "constants", "constants": {"NO3": 1.0}}}]
+            [{"source": {"name": "constants", "constants": {"NO3": 1.0}}}],
+            _small_grid(),
         )  # no raise
 
 
@@ -1607,13 +1615,14 @@ class TestWrappersPreflightPyESPER:
 @pytest.fixture
 def woa_salinity_file(tmp_path) -> Path:
     """A tiny file in the WOA layout (``s_an(time, depth, lat, lon)``, 1-degree
-    centres, NaN over land) -- enough for PyESPER's lookup; no real data needed.
+    centres, NaN over land) -- enough for PyESPER's lookup; no real data needed. It
+    varies with position, so a look-up at another place gives another salinity.
     """
     depth = np.array([0.0, 50.0, 200.0])
     lat = np.arange(-89.5, 90.0, 1.0)
     lon = np.arange(-179.5, 180.0, 1.0)
-    d, la, _lo = np.meshgrid(depth, lat, lon, indexing="ij")
-    s = (34.0 + d / 100.0 + la / 90.0).astype("float32")
+    d, la, lo = np.meshgrid(depth, lat, lon, indexing="ij")
+    s = (34.0 + d / 100.0 + la / 90.0 + lo / 180.0).astype("float32")
     ds = xr.Dataset(
         {"s_an": (("time", "depth", "lat", "lon"), s[None])},
         coords={"time": [0.0], "depth": depth, "lat": lat, "lon": lon},
@@ -2224,3 +2233,693 @@ def test_estimate_bgc_fields_drops_salinity_attrs_without_pyesper(monkeypatch):
     for name, da in out.items():
         assert not set(salt_attrs) & set(da.attrs), (name, da.attrs)
         assert "long_name" in da.attrs and "units" in da.attrs, (name, da.attrs)
+
+
+# --------------------------------------------------------------------------------------
+# Regions evaluated at another longitude (source["regions"])
+# --------------------------------------------------------------------------------------
+#: Crosses the prime meridian and holds some water cells of ``_small_grid``, on its
+#: eastern edge too.
+_NORTH_SEA = {
+    "name": "North Sea",
+    "polygon": [[-2.0, 50.0], [9.0, 50.0], [9.0, 59.0], [-2.0, 59.0]],
+    "longitude": 200.0,
+}
+
+
+def _in_north_sea(lon, lat) -> np.ndarray:
+    """The same area as ``_NORTH_SEA``, as a plain box."""
+    lon = (np.asarray(lon) + 180) % 360 - 180
+    return (lon >= -2) & (lon <= 9) & (np.asarray(lat) >= 50) & (np.asarray(lat) <= 59)
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ("text", "must be a list of mappings"),
+        ({"name": "x"}, "must be a list of mappings"),
+        (["x"], r"regions\[0\] must be a mapping"),
+        ({"polygon": None}, "must be a list of .longitude, latitude. corners"),
+        ({"polygon": [[0, 0], [1, 0], [1, 1, 1]]}, "must be a list of .longitude"),
+        ({"polygon": [[0, 0], [1, 1]]}, "at least three different corners"),
+        ({"polygon": [[0, 0], [1, 1], [360, 0]]}, "at least three different corners"),
+        ({"polygon": []}, "at least three different corners"),
+        ({"polygon": [[0, 0], [1, "a"], [1, 1]]}, "corner's latitude must be a number"),
+        ({"polygon": [[0, 0], [1, 91], [1, 1]]}, "corner's latitude must be a number"),
+        ({"polygon": [[361, 0], [1, 0], [1, 1]]}, "corner's longitude must be"),
+        ({"polygon": [[0, 0], [180, 0], [90, 9]]}, "spans 180 degrees"),
+        ({"polygon": [[0, 70], [120, 70], [240, 70]]}, "around a pole"),
+        ({"polygon": [[0, 0], [9, 0], [0, 9], [9, 9]]}, "edges of 'polygon' cross"),
+        (
+            {
+                "polygon": [[x % 360, 0] for x in range(0, 421, 60)]
+                + [[x % 360, 9] for x in range(420, -1, -60)]
+            },
+            "spans 360 degrees of longitude or more",
+        ),
+        ({"longitude": 400}, "'longitude' must be a number within"),
+        ({"longitude": float("nan")}, "'longitude' must be a number within"),
+        ({"longitude": True}, "'longitude' must be a number within"),
+        ({"longitude": None}, "'longitude' must be a number within"),
+        ({"name": " "}, "'name' must be non-empty text"),
+        ({"name": 3}, "'name' must be non-empty text"),
+        ({"lon": 3}, "'North Sea'.*unknown keys: lon"),
+    ],
+)
+def test_malformed_regions_are_refused_before_pyesper_is_needed(change, message):
+    if isinstance(change, dict) and "x" not in change.values():
+        change = [{**_NORTH_SEA, **change}]
+    with pytest.raises(ValueError, match=message):
+        validate_esper_source({"name": "ESPER", "regions": change})
+
+
+@pytest.mark.parametrize("key", ["name", "polygon", "longitude"])
+def test_a_region_needs_every_key(key):
+    region = {k: v for k, v in _NORTH_SEA.items() if k != key}
+    with pytest.raises(ValueError, match=f"lacks {key}"):
+        check_esper_regions([region])
+
+
+@pytest.mark.parametrize("key", ["region", "esper_regions", "Regions"])
+def test_a_misspelled_regions_key_is_refused(key):
+    with pytest.raises(ValueError, match=f"Unknown key.*: {key}. The key is 'regions'"):
+        validate_esper_source({"name": "ESPER", key: [_NORTH_SEA]})
+
+
+def test_edges_that_touch_do_not_cross():
+    """A closing corner, a corner given twice, a corner on an edge and a notch that
+    reaches the other side are all in order around the polygon.
+    """
+    corners = [[0, 0], [5, 0], [9, 0], [9, 9], [9, 9], [6, 9], [5, 0], [4, 9], [0, 9]]
+    checked = check_esper_regions([{**_NORTH_SEA, "polygon": [*corners, [0, 0]]}])
+    np.testing.assert_array_equal(
+        _in_polygon(np.array([1, 5, 8]), np.array([5, 5, 5]), checked[0]["polygon"]),
+        [True, False, True],
+    )
+
+
+def test_a_notch_that_reaches_a_slanted_edge_does_not_cross_it():
+    """The tip lies on the edge only to within rounding."""
+    for t in np.arange(0.1, 0.9, 0.01):
+        tip = [100.1 + 7.7 * t, 10.3 + 3.1 * t]
+        beyond = [tip[0], tip[1] - 1e-6]
+        for corner, crosses in ((tip, False), (beyond, True)):
+            polygon = [
+                [100.1, 10.3],
+                [107.8, 13.4],
+                [107.8, 20.0],
+                corner,
+                [100.1, 20.0],
+            ]
+            region = {**_NORTH_SEA, "polygon": polygon}
+            with (
+                pytest.raises(ValueError, match="edges of 'polygon' cross")
+                if crosses
+                else nullcontext()
+            ):
+                check_esper_regions([region])
+
+
+def test_regions_need_different_names():
+    with pytest.raises(ValueError, match=r"regions\[1\].*same name"):
+        check_esper_regions([_NORTH_SEA, _NORTH_SEA])
+
+
+def test_regions_are_returned_in_plain_types():
+    region = {
+        "name": "a/b.nc",
+        "polygon": ((np.float64(-2), 50), (np.int64(9), 50), (9, 59)),
+        "longitude": np.float32(200),
+    }
+    checked = check_esper_regions((region,))
+    assert checked == [
+        {
+            "name": "a/b.nc",
+            "polygon": [[-2.0, 50.0], [9.0, 50.0], [9.0, 59.0]],
+            "longitude": 200.0,
+        }
+    ]
+    assert {type(v) for corner in checked[0]["polygon"] for v in corner} == {float}
+    assert type(checked[0]["longitude"]) is float
+    assert check_esper_regions(None) == check_esper_regions([]) == []
+
+
+@pytest.mark.parametrize("shift", [0, 360, -360])
+@pytest.mark.parametrize(
+    "corners",
+    [
+        [[170, 10], [-170, 10], [-170, 30], [170, 30]],
+        [[170, 10], [190, 10], [190, 30], [170, 30]],
+        [[-170, 30], [-170, 10], [170, 10], [170, 30], [-170, 30]],
+    ],
+)
+def test_a_polygon_across_the_dateline_in_any_longitude_convention(corners, shift):
+    lon = np.array([169.9, 170.0, 175.0, 180.0, -180.0, -175.0, 190.0, -169.9, 0.0])
+    inside = [False, True, True, True, True, True, True, False, False]
+    lat = np.full(lon.shape, 20.0)
+    np.testing.assert_array_equal(_in_polygon(lon + shift, lat, corners), inside)
+    assert not _in_polygon(lon + shift, lat + 10.1, corners).any()
+
+
+def test_a_point_on_an_edge_is_inside_in_any_longitude_convention():
+    """The rounding of ``lon + 360`` does not move a point off a polygon's edge."""
+    west = np.arange(-179.9, -1, 0.7)
+    for lon in west:
+        for corner, point in ((lon, lon + 360), (lon + 360, lon)):
+            corners = [[corner, 0], [corner + 7.7, 0], [corner + 7.7, 9], [corner, 9]]
+            assert _in_polygon(np.array([point]), np.array([5.0]), corners).all()
+
+
+def test_a_concave_polygon_and_its_edges():
+    """A U-shaped sea: the land between its arms is outside, its edges are inside."""
+    u = [[350, 0], [10, 0], [10, 10], [5, 10], [5, 3], [355, 3], [355, 10], [350, 10]]
+    points = {
+        (0, 1): True,
+        (0, 5): False,  # between the arms
+        (-7, 5): True,
+        (7, 5): True,
+        (0, 3): True,  # on the inner edge
+        (-10, 5): True,  # on the outer edge
+        (10, 10): True,  # a corner
+        (7, 10): True,
+        (0, 10): False,  # level with the tops of the arms
+        (11, 5): False,
+        (20, 0): False,  # in line with the southern edge
+        (0, -0.1): False,
+    }
+    lon, lat = np.array(list(points), dtype=float).T
+    np.testing.assert_array_equal(_in_polygon(lon, lat, u), list(points.values()))
+    np.testing.assert_array_equal(
+        _in_polygon(lon % 360, lat, u[::-1]), list(points.values())
+    )
+    assert not _in_polygon(np.array([np.nan]), np.array([5.0]), u).any()
+
+
+def _grid_stub(mask) -> SimpleNamespace:
+    """Longitudes 0-3 and latitudes 50-52 with a given mask."""
+    lon, lat = np.meshgrid(np.arange(4.0), np.arange(50.0, 53.0))
+    dims = ("eta_rho", "xi_rho")
+    return SimpleNamespace(
+        ds=xr.Dataset(
+            {
+                "lon_rho": (dims, lon),
+                "lat_rho": (dims, lat),
+                "mask_rho": (dims, np.broadcast_to(mask, lon.shape)),
+            }
+        )
+    )
+
+
+#: Two arms around longitude 1 (land in the test below) and 3, but not 2.
+_U_AROUND_2 = [
+    [0.5, 49.0],
+    [3.5, 49.0],
+    [3.5, 53.0],
+    [2.6, 53.0],
+    [2.6, 49.5],
+    [1.4, 49.5],
+    [1.4, 53.0],
+    [0.5, 53.0],
+]
+
+
+def _box(name, west, east, south=49.0, north=53.0) -> dict:
+    return {
+        "name": name,
+        "polygon": [[west, south], [east, south], [east, north], [west, north]],
+        "longitude": 200.0,
+    }
+
+
+def test_regions_are_checked_against_the_water_of_the_grid():
+    west_is_land = np.array([0, 0, 1, 1])
+
+    def check(regions, mask=west_is_land):
+        check_esper_regions_on_grid({"regions": regions}, _grid_stub(mask))
+
+    check([_box("east", 1.5, 3.5)])
+    check(None)
+    with pytest.raises(ValueError, match="no water cell of the grid: 'west'. Corr"):
+        check([_box("east", 1.5, 3.5), _box("west", -0.5, 1.5)])
+    with pytest.raises(ValueError, match="no water cell of the grid: 'away'"):
+        check([_box("away", 100, 110)])
+    with pytest.raises(ValueError, match="'a' and 'b' overlap: 3 water cell"):
+        check([_box("a", 1.5, 2.5), _box("b", 2, 3.5)])
+    # They share an edge that runs through no cell, or meet on land only.
+    check([_box("a", 1.5, 2.5), _box("b", 2.5, 3.5)])
+    check([_box("a", 0.5, 2.5), _box("b", 2.5, 3.5) | {"polygon": _U_AROUND_2}])
+
+
+class _FakeConditioning:
+    """Stands in for PyESPER's ``SalinityConditioning``: the look-up returns the
+    longitude, so where it was made shows in the salinity.
+    """
+
+    low, high = 31.0, 34.0
+    ta_endmember = dic_endmember = 770.0
+    woa_salinity_path = "woa23_decav_s00_01.nc"
+
+    def __init__(self):
+        self.positions = []
+
+    def apply(self, salinity, lon, lat, depth):
+        assert salinity.ndim == 1
+        self.positions.append((lon.copy(), lat.copy(), depth.copy()))
+        return np.where(salinity < self.low, 34.0 + lon / 1000.0, salinity)
+
+    def dilute_carbonate(self, variable, estimate, salinity, conditioned):
+        if variable not in ("TA", "DIC"):
+            return estimate
+        return estimate * salinity / conditioned
+
+
+def _stand_in_pyesper(monkeypatch, conditioning=None):
+    """Replace PyESPER with estimates that depend on every input, and record the calls.
+    Asked to, it conditions the salinity as PyESPER does, at the longitude it is given.
+    """
+    calls: list[dict] = []
+
+    def fake(salt, temp, lon, lat, depth, *, variables, **kw):
+        calls.append({"salt": salt, "temp": temp, "lon": lon, "lat": lat, **kw})
+        given, cond = salt, kw.get("salinity_conditioning")
+        if cond is not None:
+            position = (
+                a.broadcast_like(salt).transpose(*salt.dims).values.ravel()
+                for a in (lon, lat, depth)
+            )
+            conditioned = cond.apply(salt.values.ravel(), *position)
+            salt = salt.copy(data=conditioned.reshape(salt.shape))
+        base = _stand_in_estimate(salt, temp, lon).transpose(*salt.dims)
+        scale = {"TA": 1.0, "DIC": 0.9, "oxygen": 0.1}
+        out = {v: base * scale.get(v, 0.005) for v in variables}
+        if cond is not None:
+            for v, da in out.items():
+                diluted = cond.dilute_carbonate(v, da.values, given.values, salt.values)
+                out[v] = da.copy(data=diluted)
+        return out
+
+    monkeypatch.setattr(
+        esper_module,
+        "_ensure_pyesper",
+        lambda path=None: {"lir": fake, "nn": fake, "mixed": fake},
+    )
+    monkeypatch.setattr(
+        esper_module, "_salinity_conditioning", lambda source: conditioning
+    )
+    return calls
+
+
+def _points():
+    """T/S on (s, y, x) at latitudes south of and in the North Sea and at longitudes west
+    of, in and east of it; fresh (28 PSU) at every other longitude.
+    """
+    lon, lat = np.meshgrid([355.0, 359.0, 3.0, 7.0, 11.0, 15.0], [48.0, 55.0])
+    shape = (2, *lon.shape)
+    salt = np.broadcast_to([35.0, 28.0, 35.0, 28.0, 35.0, 28.0], shape)
+    return (
+        xr.DataArray(np.linspace(2.0, 12.0, 24).reshape(shape), dims=("s", "y", "x")),
+        xr.DataArray(salt.copy(), dims=("s", "y", "x")),
+        xr.DataArray(lon, dims=("y", "x")),
+        xr.DataArray(lat, dims=("y", "x")),
+        xr.DataArray([-3000.0, -5.0], dims="s"),
+    )
+
+
+def _stand_in_estimate(salt, temp, lon) -> xr.DataArray:
+    """A plausible alkalinity (µmol/kg) that shows which longitude it was made with."""
+    return 770.0 + 1530.0 * salt / 35.0 + 0.1 * (lon % 360) + 0.01 * temp
+
+
+def test_only_pyesper_sees_a_regions_longitude(monkeypatch):
+    """Inside a region PyESPER gets the region's longitude; the salinity look-up, the
+    temperature conversion and the points outside keep their own.
+    """
+    cond = _FakeConditioning()
+    calls = _stand_in_pyesper(monkeypatch, cond)
+    args = _points()
+    lon, lat = args[2], args[3]
+    names = ["ALK", "DIC", "O2"]
+    plain = estimate_bgc_fields(
+        *args, source={"name": "ESPER"}, roms_variables=names, est_dates=2014.0
+    )
+    assert calls[-1]["salinity_conditioning"] is cond
+    assert calls[-1]["lon"] is lon
+    cond.positions.clear()
+
+    out = estimate_bgc_fields(
+        *args,
+        source={"name": "ESPER", "regions": [_NORTH_SEA]},
+        roms_variables=names,
+        est_dates=2014.0,
+    )
+    before, after = calls
+    inside = _in_north_sea(lon, lat)
+    assert inside.sum() == 3
+    np.testing.assert_array_equal(after["lon"], np.where(inside, 200.0, lon))
+    xr.testing.assert_identical(after["temp"], before["temp"])
+    assert "salinity_conditioning" not in after
+
+    (position,) = cond.positions
+    for given, own in zip(position, (lon, lat, np.abs(args[4])), strict=True):
+        own = own.broadcast_like(args[1]).transpose(*args[1].dims)
+        np.testing.assert_array_equal(given, own.values.ravel())
+    # the model salinity, or where that is fresh what the look-up gave at the point
+    looked_up = (34.0 + lon / 1000.0).broadcast_like(args[1]).transpose(*args[1].dims)
+    conditioned = args[1].where(args[1] > 31.0, looked_up)
+    np.testing.assert_array_equal(after["salt"], conditioned)
+
+    # Only the longitude of the estimate differs from the run without regions, whose
+    # ALK and DIC the stand-in dilutes back to the model salinity.
+    was = _stand_in_estimate(conditioned, before["temp"], lon)
+    now = _stand_in_estimate(conditioned, before["temp"], after["lon"])
+    for name in names:
+        np.testing.assert_allclose(out[name], plain[name] * (now / was), rtol=1e-12)
+        np.testing.assert_array_equal(
+            out[name].where(~inside), plain[name].where(~inside)
+        )
+
+
+@pytest.mark.parametrize("regions", [None, []])
+def test_without_a_region_the_call_is_todays(monkeypatch, regions):
+    cond = _FakeConditioning()
+    calls = _stand_in_pyesper(monkeypatch, cond)
+    args = _points()
+    out = estimate_bgc_fields(
+        *args,
+        source={"name": "ESPER", "regions": regions},
+        roms_variables=["ALK"],
+        est_dates=2014.0,
+    )
+    (call,) = calls
+    assert call["lon"] is args[2] and call["salt"] is args[1]
+    assert call["salinity_conditioning"] is cond
+    assert "esper_regions" not in out["ALK"].attrs
+
+
+def test_two_regions_take_their_own_longitudes(monkeypatch):
+    calls = _stand_in_pyesper(monkeypatch)
+    args = _points()
+    west = _box("west", 350, 0, north=60.0)
+    east = _box("east", 5, 12, north=60.0) | {"longitude": -120}
+    estimate_bgc_fields(
+        *args,
+        source={"name": "ESPER", "regions": [west, east]},
+        roms_variables=["NO3"],
+    )
+    given = calls[0]["lon"]
+    np.testing.assert_array_equal(given[0], args[2][0])
+    np.testing.assert_array_equal(given[1], [200, 200, 3, -120, -120, 15])
+
+
+def test_regions_stay_lazy_and_keep_the_chunks(monkeypatch):
+    _stand_in_pyesper(monkeypatch, _FakeConditioning())
+    temp, salt, lon, lat, depth = _points()
+    source = {"name": "ESPER", "regions": [_NORTH_SEA]}
+    names = ["ALK", "O2"]
+    eager = estimate_bgc_fields(
+        temp, salt, lon, lat, depth, source=source, roms_variables=names
+    )
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("computed while building the graph")
+
+    plan = {"s": 2, "y": 2, "x": 3}
+    monkeypatch.setattr(esper_module, "_pyesper_chunk_plan", lambda *a: plan)
+    with dask.config.set(scheduler=refuse):
+        lazy = estimate_bgc_fields(
+            temp.chunk({"x": 1}),
+            salt.chunk({"x": 1}),
+            lon.chunk({"x": 1}),
+            lat.chunk({"x": 1}),
+            depth,
+            source=source,
+            roms_variables=names,
+        )
+    for name in names:
+        assert lazy[name].chunks == ((2,), (2,), (3, 3))
+        xr.testing.assert_identical(lazy[name].compute(), eager[name])
+
+
+@pytest.mark.parametrize("conditioning", [None, _FakeConditioning()])
+def test_each_estimate_records_the_regions(monkeypatch, conditioning):
+    _stand_in_pyesper(monkeypatch, conditioning)
+    out = estimate_bgc_fields(
+        *_points(),
+        source={"name": "ESPER", "regions": [_NORTH_SEA]},
+    )
+    assert set(out) == set(ESPER_SUPPORTED_VARS)
+    for name, da in out.items():
+        assert json.loads(da.attrs["esper_regions"]) == [_NORTH_SEA]
+        note = da.attrs["esper_regions_note"]
+        assert "as if the point were at that region's longitude" in note
+        assert ("anthropogenic carbon" in note) == (name == "DIC")
+        conditioned = conditioning is not None
+        assert ("the salinity conditioning and the temperature" in note) == conditioned
+        assert ("esper_salinity_conditioning" in da.attrs) == conditioned
+
+
+@needs_pyesper
+@pytest.mark.parametrize("method", ["nn", "lir", "mixed"])
+def test_regions_only_change_the_points_inside_with_pyesper(method, woa_salinity_file):
+    """The option moves the points in a region, and only those, bit for bit.
+
+    With the real PyESPER, and salinities in, above and below the conditioning band:
+
+    - outside, the estimates equal those without the option, although their salinity was
+      conditioned here and not in PyESPER;
+    - so do the estimates inside where a region's longitude is the points' own. This
+      fails if a later PyESPER conditions differently from its public functions;
+    - inside, they equal PyESPER called directly at the region's longitude, with the
+      salinity conditioned at the points' own.
+    """
+    from PyESPER.salinity_conditioning import SalinityConditioning
+
+    rng = np.random.default_rng(1)
+    n = 400
+    lon, lat = rng.uniform(-10, 15, n), rng.uniform(45, 65, n)
+    lon[:200] = 3.0  # a region can have the points' own longitude only if they share it
+    temp, salt, depth = (
+        rng.uniform(0, 15, n),
+        np.concatenate([rng.uniform(2, 36, n // 2), rng.uniform(30, 36, n // 2)]),
+        rng.uniform(0, 3000, n),
+    )
+
+    def points(values):
+        return xr.DataArray(values, dims="p")
+
+    source = {
+        "name": "ESPER",
+        "path": _PYESPER_PATH,
+        "method": method,
+        "salinity_conditioning": {"woa_salinity_path": str(woa_salinity_file)},
+    }
+
+    def estimate(**extra):
+        return estimate_bgc_fields(
+            *(points(v) for v in (temp, salt, lon, lat, -depth)),
+            source={**source, **extra},
+            est_dates=2014.0,
+        )
+
+    plain = estimate()
+    moved = estimate(regions=[_NORTH_SEA])
+    unmoved = estimate(regions=[{**_NORTH_SEA, "longitude": 3.0}])
+
+    inside = _in_north_sea(lon, lat)
+    assert (inside & (salt < 31)).sum() > 10 and (inside & (salt > 34)).sum() > 10
+    assert (~inside & (salt < 31)).sum() > 10 and (~inside & (salt > 34)).sum() > 10
+    conditioning = SalinityConditioning(woa_salinity_file)
+    conditioned = conditioning.apply(salt, lon, lat, depth)
+    direct = esper_module._ensure_pyesper(_PYESPER_PATH)[method](
+        points(conditioned),
+        in_situ_temperature(*(points(v) for v in (temp, salt, depth, lon, lat))),
+        points(np.full(n, 200.0)),
+        points(lat),
+        points(depth),
+        variables=list(esper_module.ESPER_TO_ROMS),
+        path=_PYESPER_PATH,
+        est_dates=2014.0,
+    )
+    density = compute_in_situ_density(*(points(v) for v in (temp, salt, depth, lat)))
+    for name in ESPER_SUPPORTED_VARS:
+        assert np.isfinite(plain[name]).all()
+        np.testing.assert_array_equal(moved[name][~inside], plain[name][~inside])
+        np.testing.assert_array_equal(unmoved[name][:200], plain[name][:200])
+        esper_name = esper_module.ROMS_TO_ESPER[name]
+        expected = conditioning.dilute_carbonate(
+            esper_name, direct[esper_name].values, salt, conditioned
+        ) * (density / 1000.0)
+        np.testing.assert_array_equal(
+            moved[name][inside], expected.clip(min=ESPER_FLOORS[name])[inside]
+        )
+    assert (moved["ALK"] != plain["ALK"])[inside].all()
+
+
+@pytest.fixture
+def one_physics(monkeypatch):
+    """Let every wrapper built in a test reuse the physics of the first.
+
+    Two builds of the boundary physics on ``_small_grid`` are not always equal: now and
+    then a cell is 0 in one of them. A test with this fixture says nothing about physics.
+    """
+
+    def reuse(cls):
+        build, first = cls.__post_init__, {}
+
+        def post_init(self):
+            if self.type != "physics":
+                return build(self)
+            if not first:
+                build(self)
+                first.update(vars(self))
+            vars(self).update(first, ds=first["ds"].copy())
+
+        monkeypatch.setattr(cls, "__post_init__", post_init)
+
+    reuse(InitialConditionsSource)
+    reuse(BoundaryForcingSource)
+
+
+def _wrapper_with_regions(kind: str, regions, groom=False):
+    """An ESPER InitialConditions or BoundaryForcing on ``_small_grid``."""
+    source = {"name": "ESPER", "salinity_conditioning": {"woa_salinity_path": "x/y.nc"}}
+    if regions is not None:
+        source["regions"] = regions
+    common = dict(
+        grid=_small_grid(),
+        source={
+            "name": "GLORYS",
+            "path": Path(download_test_data("GLORYS_coarse_test_data.nc")),
+        },
+        bgc_sources=[{"source": source}],
+        bgc_model=BGCMarbl,
+        groom=groom,
+        bypass_validation=True,
+    )
+    if kind == "ic":
+        return InitialConditions(ini_time=datetime(2021, 6, 29), **common)
+    return BoundaryForcing(
+        start_time=datetime(2021, 6, 29), end_time=datetime(2021, 6, 30), **common
+    )
+
+
+@pytest.mark.parametrize("kind", ["ic", "bf"])
+@pytest.mark.parametrize("groom", [True, False])
+def test_regions_through_the_wrappers(monkeypatch, one_physics, tmp_path, kind, groom):
+    """The saved files change inside the region only, in every tracer ESPER supplies and
+    in the ALT_CO2 copies alike. Those record it; the tracers filled with a constant
+    do not.
+    """
+    _stand_in_pyesper(monkeypatch, _FakeConditioning())
+    plain = _wrapper_with_regions(kind, None, groom)
+    obj = _wrapper_with_regions(kind, [_NORTH_SEA], groom)
+    grid_ds = obj.grid.ds
+    # Initial conditions have values on land too, so the region changes them there
+    inside = grid_ds["mask_rho"].copy(
+        data=_in_north_sea(grid_ds["lon_rho"], grid_ds["lat_rho"])
+    )
+    assert int(inside.sum()) == 5 and int((inside * grid_ds["mask_rho"]).sum()) == 4
+
+    def saved(obj, name):
+        files = (obj if kind == "ic" else obj.bgc[0]).save(tmp_path / name)
+        with xr.open_mfdataset(files) as ds:
+            return ds.load()
+
+    before, after = saved(plain, "plain.nc"), saved(obj, "regions.nc")
+    if kind == "ic":
+        parts = {"": inside}
+    else:
+        parts = {
+            "_south": inside.isel(eta_rho=0),
+            "_east": inside.isel(xi_rho=-1),
+            "_north": inside.isel(eta_rho=-1),
+        }
+        assert [int(here.sum()) for here in parts.values()] == [0, 2, 0]
+    for suffix, here in parts.items():
+        for name in (*ESPER_SUPPORTED_VARS, "ALK_ALT_CO2", "DIC_ALT_CO2"):
+            old, new = before[name + suffix], after[name + suffix]
+            np.testing.assert_array_equal(
+                (old != new).transpose(..., *here.dims),
+                np.broadcast_to(here, old.shape),
+            )
+            assert json.loads(new.attrs["esper_regions"]) == [_NORTH_SEA]
+            assert "esper_regions_note" in new.attrs
+            assert "esper_regions" not in old.attrs
+        for name in ("ALK", "DIC"):
+            np.testing.assert_array_equal(
+                after[name + suffix], after[f"{name}_ALT_CO2{suffix}"]
+            )
+        constant = after["DOC" + suffix]
+        assert float(constant.min()) == float(constant.max())
+        assert {"long_name", "units"} <= set(constant.attrs)
+        assert not [key for key in constant.attrs if key.startswith("esper_")]
+
+
+def test_initial_and_boundary_data_agree_on_the_edge(monkeypatch):
+    """The boundary's coordinates are in another longitude convention than the grid's;
+    both must put the same cells of the edge in the region.
+    """
+    calls = _stand_in_pyesper(monkeypatch)
+    _wrapper_with_regions("ic", [_NORTH_SEA])
+    _wrapper_with_regions("bf", [_NORTH_SEA])
+    initial, *boundary = [c["lon"] for c in calls]
+    assert initial.max() > 180 and min(float(lon.min()) for lon in boundary) < 0
+    east = next(lon for lon in boundary if lon.dims == ("eta_rho",))
+    np.testing.assert_allclose(east % 360, initial.isel(xi_rho=-1) % 360)
+    assert int((east == 200).sum()) == 2
+
+
+@pytest.mark.parametrize("kind", ["ic", "bf"])
+def test_regions_that_do_not_fit_the_grid_fail_before_the_physics(monkeypatch, kind):
+    _stand_in_pyesper(monkeypatch)
+    monkeypatch.setattr(
+        InitialConditionsSource if kind == "ic" else BoundaryForcingSource,
+        "__post_init__",
+        lambda self: pytest.fail("built the physics source"),
+    )
+    with pytest.raises(ValueError, match="no water cell of the grid: 'far away'"):
+        _wrapper_with_regions(kind, [_box("far away", 100, 110)])
+
+
+@pytest.mark.parametrize("cls", [InitialConditionsSource, BoundaryForcingSource])
+def test_a_bgc_source_checks_its_regions_against_the_grid(monkeypatch, cls):
+    """The constituent sources can be built without the wrappers."""
+    _stand_in_pyesper(monkeypatch)
+    kind = "ic" if cls is InitialConditionsSource else "bf"
+    built = _wrapper_with_regions(kind, None)
+    times = (
+        {"ini_time": built.ini_time}
+        if kind == "ic"
+        else {"start_time": built.start_time, "end_time": built.end_time}
+    )
+    with pytest.raises(ValueError, match="no water cell of the grid: 'far away'"):
+        cls(
+            grid=built.grid,
+            type="bgc",
+            source={"name": "ESPER", "regions": [_box("far away", 100, 110)]},
+            physics_forcing=built.physics,
+            **times,
+        )
+
+
+@pytest.mark.parametrize("kind", ["ic", "bf"])
+def test_regions_survive_yaml_round_trips(monkeypatch, one_physics, tmp_path, kind):
+    """Tuples and NumPy numbers are written as plain YAML, a name that looks like a path
+    stays text, and from the same physics the YAML regenerates the same BGC data.
+    """
+    _stand_in_pyesper(monkeypatch, _FakeConditioning())
+    region = {
+        "name": "North Sea/Skagerrak.nc",
+        "polygon": tuple((np.float64(x), y) for x, y in _NORTH_SEA["polygon"]),
+        "longitude": np.int64(200),
+    }
+    obj = _wrapper_with_regions(kind, (region,))
+    first, second = tmp_path / "first.yaml", tmp_path / "second.yaml"
+    obj.to_yaml(first)
+    reloaded = type(obj).from_yaml(first)
+    reloaded.to_yaml(second)
+    assert first.read_text() == second.read_text()
+    assert reloaded.bgc_sources[0]["source"]["regions"] == [
+        {**_NORTH_SEA, "name": region["name"]}
+    ]
+    xr.testing.assert_identical(_bgc_ds(reloaded).load(), _bgc_ds(obj).load())

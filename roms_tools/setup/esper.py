@@ -47,10 +47,12 @@ manual ``serialize_dask`` escape hatch is what remains of it.)
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import os
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from numbers import Real
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -68,6 +70,8 @@ from roms_tools.setup.utils import (
 
 if TYPE_CHECKING:
     from PyESPER.salinity_conditioning import SalinityConditioning
+
+    from roms_tools import Grid
 
 # Fallback ceiling on ESPER chunk size, used only when PyESPER does not expose its
 # own budget helper. Equal to the value PyESPER itself hard-coded before it made the
@@ -150,6 +154,21 @@ ESPER_FLOORS: dict[str, float] = {
 }
 
 _VALID_METHODS = ("lir", "nn", "mixed")
+
+#: The keys of an item of the ESPER source's ``regions``, all required.
+_REGION_KEYS = ("name", "polygon", "longitude")
+
+#: What ``regions`` does, for the attributes of the estimates it applies to.
+_REGIONS_NOTE = (
+    "inside the polygons in esper_regions (corners as [longitude, latitude]), PyESPER "
+    "was evaluated as if the point were at that region's longitude, which sets its "
+    "choice of coefficients and its longitude predictor; {others} used the point's own "
+    "position"
+)
+_REGIONS_NOTE_DIC = (
+    "; PyESPER's anthropogenic carbon term, looked up on a map, was also taken at that "
+    "longitude"
+)
 
 #: Shared install guidance. ``{problem}`` names which of the two failure modes was hit
 #: -- nothing importable at all, versus an importable PyESPER that turns out to be
@@ -335,8 +354,289 @@ def validate_esper_source(source: dict) -> None:
             "Grooming is no longer a key of the ESPER source: pass groom=True/False "
             "(and optionally groom_settings) to InitialConditions or BoundaryForcing."
         )
+    if misspelled := [
+        str(key) for key in source if "region" in str(key).lower() and key != "regions"
+    ]:
+        raise ValueError(
+            f"Unknown key of the ESPER source: {', '.join(misspelled)}. The key is "
+            "'regions'."
+        )
+    check_esper_regions(source.get("regions"))
     _ensure_pyesper(source.get("path"))
     _salinity_conditioning(source)
+
+
+def check_esper_regions(regions: Any) -> list[dict[str, Any]]:
+    """Check the ESPER source's ``regions`` option and return it in plain YAML types.
+
+    Parameters
+    ----------
+    regions : list of dict or None
+        The option as described in :func:`estimate_bgc_fields`.
+
+    Returns
+    -------
+    list of dict
+        A copy with text names, float corners as ``[longitude, latitude]`` and float
+        longitudes; empty if no region is given.
+
+    Raises
+    ------
+    ValueError
+        If the option is malformed. The message names the region.
+    """
+    keys = ", ".join(_REGION_KEYS)
+    if regions is None:
+        return []
+    if not isinstance(regions, list | tuple):
+        raise ValueError(
+            f"ESPER source 'regions' must be a list of mappings with the keys {keys}; "
+            f"got {regions!r}."
+        )
+    checked: list[dict[str, Any]] = []
+    for i, region in enumerate(regions):
+        where = f"ESPER source regions[{i}]"
+        if not isinstance(region, Mapping):
+            raise ValueError(
+                f"{where} must be a mapping with the keys {keys}; got {region!r}."
+            )
+        name = region.get("name")
+        if name is not None:
+            where += f" ({name!r})"
+        if missing := [key for key in _REGION_KEYS if key not in region]:
+            raise ValueError(f"{where} lacks {', '.join(missing)}.")
+        if extra := [str(key) for key in region if key not in _REGION_KEYS]:
+            raise ValueError(
+                f"{where} has unknown keys: {', '.join(extra)}. The keys are {keys}."
+            )
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{where}: 'name' must be non-empty text.")
+        if name in (other["name"] for other in checked):
+            raise ValueError(f"{where}: another region has the same name.")
+        polygon = region["polygon"]
+        if not isinstance(polygon, list | tuple) or not all(
+            isinstance(corner, list | tuple) and len(corner) == 2 for corner in polygon
+        ):
+            raise ValueError(
+                f"{where}: 'polygon' must be a list of [longitude, latitude] corners; "
+                f"got {polygon!r}."
+            )
+        corners = [
+            [
+                _region_number(lon, -180.0, 360.0, f"{where}: a corner's longitude"),
+                _region_number(lat, -90.0, 90.0, f"{where}: a corner's latitude"),
+            ]
+            for lon, lat in polygon
+        ]
+        checked.append(
+            {
+                "name": name,
+                "polygon": corners,
+                "longitude": _region_number(
+                    region["longitude"], -180.0, 360.0, f"{where}: 'longitude'"
+                ),
+            }
+        )
+        if _crosses_itself(_unwrapped_polygon(corners, where)[0]):
+            raise ValueError(
+                f"{where}: the edges of 'polygon' cross each other. List the corners in "
+                "order around it."
+            )
+    return checked
+
+
+def _region_number(value: Any, lower: float, upper: float, where: str) -> float:
+    """Return ``value`` as a float within ``[lower, upper]``, or raise a ValueError."""
+    if isinstance(value, Real) and not isinstance(value, bool):
+        number = float(value)
+        if lower <= number <= upper:  # False for NaN
+            return number
+    raise ValueError(
+        f"{where} must be a number within [{lower:g}, {upper:g}]; got {value!r}."
+    )
+
+
+def _unwrapped_polygon(
+    corners: list[list[float]], where: str = "polygon"
+) -> tuple[np.ndarray, float]:
+    """Return a polygon's corners with longitudes relative to its middle, and the middle.
+
+    Each edge runs the shorter way round, so a polygon across the dateline or the prime
+    meridian needs no special spelling and mixed longitude conventions are the same
+    polygon. Offsets are rounded to 1e-9 degrees (0.1 mm), like the points in
+    :func:`_in_polygon`, to remove what the subtraction adds.
+
+    Raises
+    ------
+    ValueError
+        If there are fewer than three different corners, an edge spans 180 degrees (it
+        has no shorter way), or the edges run around a pole.
+    """
+    lon, lat = np.array(corners, dtype=np.float64).reshape(-1, 2).T
+    if len({(x % 360, y) for x, y in zip(lon, lat, strict=True)}) < 3:
+        raise ValueError(f"{where}: 'polygon' needs at least three different corners.")
+    steps = (np.diff(lon, append=lon[0]) + 180) % 360 - 180
+    if (steps == -180).any():
+        raise ValueError(
+            f"{where}: an edge of 'polygon' spans 180 degrees of longitude, so its "
+            "direction is ambiguous. Add a corner in between."
+        )
+    if abs(steps.sum()) > 1:
+        raise ValueError(f"{where}: 'polygon' must not run around a pole.")
+    unwrapped = lon[0] + np.concatenate(([0.0], np.cumsum(steps)[:-1]))
+    if np.ptp(unwrapped) >= 360:
+        raise ValueError(f"{where}: 'polygon' spans 360 degrees of longitude or more.")
+    middle = float((unwrapped.min() + unwrapped.max()) / 2)
+    return np.column_stack([np.round(unwrapped - middle, 9), lat]), middle
+
+
+def _crosses_itself(polygon: np.ndarray) -> bool:
+    """Return whether two edges of a polygon cross, as when its corners are out of order.
+
+    Edges that only touch, to 1e-9 degrees as in :func:`_in_polygon`, do not count.
+    """
+    x, y = polygon.T
+    dx, dy = np.roll(x, -1) - x, np.roll(y, -1) - y
+    # On which side of the line through edge i (row) corner j (column) lies
+    side = dx[:, None] * (y - y[:, None]) - dy[:, None] * (x - x[:, None])
+    side[np.abs(side) <= 1e-9 * np.hypot(dx, dy)[:, None]] = 0.0
+    splits = side * np.roll(side, -1, axis=1) < 0
+    return bool((splits & splits.T).any())
+
+
+def _in_polygon(
+    lon: np.ndarray, lat: np.ndarray, corners: list[list[float]]
+) -> np.ndarray:
+    """Return where points lie inside a polygon, in any longitude convention.
+
+    Edges are straight in longitude and latitude, and belong to the polygon.
+    """
+    polygon, middle = _unwrapped_polygon(corners)
+    x = np.round((np.asarray(lon, dtype=np.float64) - middle + 180) % 360 - 180, 9)
+    inside = np.zeros(x.shape, dtype=bool)
+    on_edge = np.zeros(x.shape, dtype=bool)
+    for (x0, y0), (x1, y1) in zip(polygon, np.roll(polygon, -1, axis=0), strict=True):
+        # The point's distance from the edge's line, times the edge's length
+        side = (x1 - x0) * (lat - y0) - (y1 - y0) * (x - x0)
+        on_edge |= (
+            (np.abs(side) <= 1e-9 * np.hypot(x1 - x0, y1 - y0))
+            & (x >= min(x0, x1))
+            & (x <= max(x0, x1))
+            & (lat >= min(y0, y1))
+            & (lat <= max(y0, y1))
+        )
+        crosses = (y0 > lat) != (y1 > lat)
+        inside ^= crosses & ((side if y1 > y0 else -side) > 0)  # edge lies to the east
+    return inside | on_edge
+
+
+def check_esper_regions_on_grid(source: dict, grid: Grid) -> None:
+    """Check the ``regions`` of an ESPER ``source`` against the water cells of ``grid``.
+
+    Raises
+    ------
+    ValueError
+        If a region holds no water cell, or if a water cell lies in two regions.
+    """
+    regions = check_esper_regions(source.get("regions"))
+    if not regions:
+        return
+    lon, lat = grid.ds["lon_rho"].values, grid.ds["lat_rho"].values
+    wet = grid.ds["mask_rho"].values > 0
+    cells = [_in_polygon(lon, lat, region["polygon"]) & wet for region in regions]
+    if empty := [
+        repr(region["name"])
+        for region, inside in zip(regions, cells, strict=True)
+        if not inside.any()
+    ]:
+        raise ValueError(
+            "These 'regions' of the ESPER source hold no water cell of the grid: "
+            f"{', '.join(empty)}. Correct or remove them."
+        )
+    for i, first in enumerate(cells):
+        for j in range(i):
+            if n := int((first & cells[j]).sum()):
+                raise ValueError(
+                    f"ESPER source regions {regions[j]['name']!r} and "
+                    f"{regions[i]['name']!r} overlap: {n} water cell(s) of the grid lie "
+                    "in both (a polygon's edges belong to it)."
+                )
+
+
+def _longitude_for_esper(
+    lon: xr.DataArray, lat: xr.DataArray, regions: list[dict[str, Any]]
+) -> xr.DataArray:
+    """The longitude to evaluate PyESPER at: a region's inside it, else the point's own."""
+
+    def replace(lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
+        lon, lat = np.broadcast_arrays(lon, lat)
+        out = np.array(lon, dtype=np.float64)
+        for region in regions:
+            out[_in_polygon(lon, lat, region["polygon"])] = region["longitude"]
+        return out
+
+    return xr.apply_ufunc(
+        replace, lon, lat, dask="parallelized", output_dtypes=[np.float64]
+    )
+
+
+def _condition_salinity(
+    conditioning: SalinityConditioning,
+    salt: xr.DataArray,
+    lon: xr.DataArray,
+    lat: xr.DataArray,
+    depth: xr.DataArray,
+) -> xr.DataArray:
+    """The salinity PyESPER would evaluate at with ``conditioning``, as it computes it.
+
+    PyESPER looks its salinity climatology up at the one longitude it is given. With
+    ``regions`` that is not always the point's own, so the caller does this step itself
+    and calls PyESPER without conditioning.
+    """
+
+    def block(*arrays: np.ndarray) -> np.ndarray:
+        s, *position = np.broadcast_arrays(
+            *(np.asarray(a, dtype=np.float64) for a in arrays)
+        )
+        ok = np.logical_and.reduce([np.isfinite(a) for a in (s, *position)])
+        out = np.full(s.shape, np.nan)
+        if ok.any():
+            out[ok] = conditioning.apply(s[ok], *(a[ok] for a in position))
+        return out
+
+    return xr.apply_ufunc(
+        block,
+        salt,
+        lon,
+        lat,
+        depth,
+        dask="parallelized",
+        output_dtypes=[np.float64],
+    ).transpose(*salt.dims, ...)
+
+
+def _dilute_carbonate(
+    conditioning: SalinityConditioning,
+    esper_name: str,
+    estimate: xr.DataArray,
+    salt: xr.DataArray,
+    conditioned: xr.DataArray,
+) -> xr.DataArray:
+    """Move an estimate made at ``conditioned`` to the model salinity, as PyESPER does
+    after a conditioned estimate (it decides which variables that applies to).
+    """
+
+    def block(*arrays: np.ndarray) -> np.ndarray:
+        return conditioning.dilute_carbonate(esper_name, *np.broadcast_arrays(*arrays))
+
+    return xr.apply_ufunc(
+        block,
+        estimate,
+        salt.astype(np.float64),
+        conditioned,
+        dask="parallelized",
+        output_dtypes=[np.float64],
+    )
 
 
 def _groomed_esper_vars(companion: Any) -> list[str]:
@@ -495,6 +795,15 @@ def estimate_bgc_fields(
         ``salinity_conditioning`` (optional mapping, see :func:`_salinity_conditioning`)
         makes PyESPER evaluate the nets at a climatological salinity wherever the
         model salinity is below the nets' training support.
+        ``regions`` (optional list) evaluates PyESPER at another longitude inside named
+        polygons, for seas where its basin table picks the coefficients of the wrong
+        ocean. Each item is ``{"name": ..., "polygon": [[lon, lat], ...],
+        "longitude": ...}``. Longitudes are in any convention, a polygon's edges are
+        straight in longitude and latitude and belong to it, and it may cross the
+        dateline. Only PyESPER's coefficients and longitude predictor, and for DIC its
+        anthropogenic carbon term, use that longitude; the temperature conversion and
+        the salinity conditioning keep the point's own. Outside every polygon the
+        estimates are the same as without the option.
     roms_variables : sequence of str
         ROMS/MARBL tracer names to derive (subset of :data:`ESPER_SUPPORTED_VARS`).
     est_dates : float or xarray.DataArray, optional
@@ -512,6 +821,7 @@ def estimate_bgc_fields(
     equation = source.get("equation", 8)
     path = source.get("path") or ""
     conditioning = _salinity_conditioning(source)
+    regions = check_esper_regions(source.get("regions"))
 
     unknown = [v for v in roms_variables if v not in ROMS_TO_ESPER]
     if unknown:
@@ -553,10 +863,20 @@ def estimate_bgc_fields(
     # in O2 and too low in Si, ALK and DIC.
     temp_in_situ = in_situ_temperature(temp, salt, depth_pos, lon, lat)
 
+    # PyESPER takes one longitude, for its coefficients and predictor and for the
+    # conditioning's look-up. With regions only the former may move, so the conditioning
+    # is done here, with PyESPER's own functions, before and after the call.
+    split_conditioning = bool(regions) and conditioning is not None
+    salt_esper, lon_esper = salt, lon
+    if regions:
+        lon_esper = _longitude_for_esper(lon, lat, regions)
+    if split_conditioning:
+        salt_esper = _condition_salinity(conditioning, salt, lon, lat, depth_pos)
+
     est = estimate(
-        salt,
+        salt_esper,
         temp_in_situ,
-        lon,
+        lon_esper,
         lat,
         depth_pos,
         variables=esper_vars,
@@ -567,8 +887,17 @@ def estimate_bgc_fields(
         # working with conditioning off (the convention _pyesper_point_budget's
         # fallback follows too), and passing it explicitly as None broke exactly
         # that, after the physics regrid had already run.
-        **({} if conditioning is None else {"salinity_conditioning": conditioning}),
+        **(
+            {}
+            if conditioning is None or split_conditioning
+            else {"salinity_conditioning": conditioning}
+        ),
     )
+    if split_conditioning:
+        est = {
+            name: _dilute_carbonate(conditioning, name, da, salt, salt_esper)
+            for name, da in est.items()
+        }
 
     # Results are deliberately left lazy: PyESPER's own kernel lock keeps its
     # chunks one-at-a-time internally, so there is no reason to materialise them
@@ -621,5 +950,13 @@ def estimate_bgc_fields(
                     f"conservative mixing line (freshwater endmember {endmember:g} "
                     "umol/kg)"
                 )
+        if regions:
+            da.attrs["esper_regions"] = json.dumps(regions)
+            others = "the temperature and density conversions"
+            if conditioning is not None:
+                others = f"the salinity conditioning and {others}"
+            da.attrs["esper_regions_note"] = _REGIONS_NOTE.format(others=others) + (
+                _REGIONS_NOTE_DIC if roms_name == "DIC" else ""
+            )
         out[roms_name] = da
     return out

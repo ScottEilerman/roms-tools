@@ -2945,9 +2945,10 @@ def normalize_paths(value: Any) -> Any:
     if isinstance(value, list):
         return [normalize_paths(v) for v in value]
     if isinstance(value, dict):
-        # The names in these options of a grid are text, even with a "/" in them
+        # The names in a grid's `closed_areas` and `passages` and in an ESPER source's
+        # `regions` are text, even with a "/" in them
         return {
-            k: v if k in ("closed_areas", "passages") else normalize_paths(v)
+            k: v if k in ("closed_areas", "passages", "regions") else normalize_paths(v)
             for k, v in value.items()
         }
     return value
@@ -3029,6 +3030,13 @@ def serialize_source_dict(
     # Path objects on load, so a loaded source has to serialize again. (Grid objects
     # pass through serialize_paths untouched and are handled below.)
     src = serialize_paths(src)
+
+    # An ESPER source's regions may hold tuples and NumPy numbers
+    if src.get("name") == "ESPER" and src.get("regions"):
+        # Local import: esper.py imports this module.
+        from roms_tools.setup.esper import check_esper_regions
+
+        src["regions"] = check_esper_regions(src["regions"])
 
     # Serialize nested grid
     if "grid" in src and src["grid"] is not None:
@@ -3135,9 +3143,11 @@ def forwardable_fields(
     return frozenset((wrapper & source) - set(exclude))
 
 
-def preflight_esper_sources(bgc_sources: Iterable[dict[str, Any]]) -> None:
+def preflight_esper_sources(
+    bgc_sources: Iterable[dict[str, Any]], grid: "Grid"
+) -> None:
     """Validate every ESPER item in ``bgc_sources`` -- including that PyESPER is
-    importable -- BEFORE anything expensive runs.
+    importable, and its ``regions`` against ``grid`` -- BEFORE anything expensive runs.
 
     The wrapper classes build their physics source first and only then each bgc
     companion, whose own ``_input_checks`` is where an ESPER source is normally
@@ -3152,9 +3162,13 @@ def preflight_esper_sources(bgc_sources: Iterable[dict[str, Any]]) -> None:
         src = item.get("source") if isinstance(item, dict) else None
         if isinstance(src, dict) and src.get("name") == "ESPER":
             # Local import: esper.py imports this module.
-            from roms_tools.setup.esper import validate_esper_source
+            from roms_tools.setup.esper import (
+                check_esper_regions_on_grid,
+                validate_esper_source,
+            )
 
             validate_esper_source(src)
+            check_esper_regions_on_grid(src, grid)
 
 
 def build_bgc_companions(

@@ -1039,6 +1039,8 @@ class _ForcingBGCAdapter:
         if template is None:
             return False
         val = xr.full_like(template, value).astype(np.float32)
+        # The template may be an ESPER estimate; what was done to that is not true here.
+        val.attrs = {k: v for k, v in val.attrs.items() if not k.startswith("esper_")}
         self._write(bare, suffix, val)
         return True
 
