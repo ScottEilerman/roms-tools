@@ -49,6 +49,7 @@ from roms_tools.setup.utils import (
     RawDataSource,
     add_time_info_to_ds,
     add_tracer_metadata_to_ds,
+    count_wet_faces,
     expand_monthly_climatology_time_axis,
     find_coastal_cells,
     from_yaml,
@@ -458,6 +459,58 @@ def _sample_points_chunkwise(
     )
 
 
+def _spread_over_nearest_cells(
+    faces: np.ndarray,
+    origin: tuple[int, int],
+    n: int,
+    taken: set[tuple[int, int]],
+    name: str,
+) -> dict[tuple[int, int], float]:
+    """Pick the ``n`` free land cells with wet faces that are nearest to ``origin``.
+
+    Parameters
+    ----------
+    faces : np.ndarray
+        Number of wet faces of each cell (``count_wet_faces``).
+    origin : tuple[int, int]
+        ``(eta_rho, xi_rho)`` cell from which distance is counted, in grid cells.
+    n : int
+        Number of cells to pick.
+    taken : set[tuple[int, int]]
+        Cells that must not be picked. Cells on the outermost rows and columns are
+        never picked either.
+    name : str
+        River name, for the error message.
+
+    Returns
+    -------
+    dict[tuple[int, int], float]
+        Picked cells mapped to their share of the river, proportional to their
+        number of wet faces. Ties in distance go to the smaller ``(eta, xi)``.
+
+    Raises
+    ------
+    ValueError
+        If there are fewer than ``n`` free cells.
+    """
+    free = np.zeros_like(faces)
+    free[1:-1, 1:-1] = faces[1:-1, 1:-1]
+    for cell in taken:
+        free[cell] = 0
+
+    cells = np.argwhere(free > 0)  # sorted by (eta, xi)
+    if len(cells) < n:
+        raise ValueError(
+            f"Cannot spread river `{name}`: found {len(cells)} free coastal cells, "
+            f"but `spread_cells` asks for {n}."
+        )
+    distance = ((cells - origin) ** 2).sum(axis=1)
+    picked = cells[np.argsort(distance, kind="stable")[:n]]
+
+    total = free[picked[:, 0], picked[:, 1]].sum()
+    return {(int(eta), int(xi)): float(free[eta, xi] / total) for eta, xi in picked}
+
+
 @dataclass(kw_only=True)
 class RiverForcing:
     """Represents river forcing input data for ROMS.
@@ -571,21 +624,45 @@ class RiverForcing:
         from the ``indices`` attribute of a ``RiverForcing`` created without
         this argument, edit that dictionary, and pass it back.
 
-        Each river's discharge is split evenly over its listed cells
-        (``river_fraction = 1 / len(cells)``), and each cell must be a coastal
-        land cell: a land cell with at least one wet neighbor, as UCLA-ROMS
-        requires. Rivers that share a cell are merged into one ``overlap_*``
-        river.
+        A river's discharge is split evenly over its listed cells
+        (``river_fraction = 1 / len(cells)``), and rivers that share a cell are
+        merged into one ``overlap_*`` river. A river named in ``spread_cells``
+        is the exception: its one listed cell is where the spreading starts.
+        Each cell must be a coastal land cell: a land cell with at least one wet
+        neighbor, as UCLA-ROMS requires.
 
         Without ``indices``, each river's whole discharge enters the single
-        coastline cell nearest its mouth. At high resolution this can be too
-        much water for one cell. For example, a discharge of 3,850 m3/s into
+        coastline cell nearest its mouth, unless the river is in
+        ``spread_cells``. At high resolution this can be too much water for one
+        cell. For example, a discharge of 3,850 m3/s into
         one cell of a 2 km grid is about 83 m/day through that cell, which can
         drive salinity negative in a shallow cell and make the run fail days
         later, so a short test run does not reveal it. On an 8 km grid the
         same discharge is about 5 m/day. Before a long run, divide each
         river's discharge by the area of its river cell, and spread large
-        rivers over several coastline cells with ``indices``.
+        rivers over several coastline cells, with ``spread_cells`` or by hand
+        with ``indices``.
+    spread_cells : dict[str, int], optional
+        River names mapped to a number of land cells ``N``. The discharge of
+        each named river is spread over the ``N`` coastal land cells nearest to
+        its own cell (from ``indices`` or the automatic placement, which must be
+        a single cell), with ``river_fraction`` proportional to each cell's
+        number of wet faces, so that every wet face of the ``N`` cells carries
+        the same flux. The river's total discharge, temperature, salinity and
+        tracers do not change. Defaults to ``None``, which spreads no river.
+
+        Example:
+            spread_cells = {'Lagarfljot': 4}
+
+        The ``indices`` attribute keeps the river's own cell, not the cells it
+        is spread over. Distance is counted in grid cells, not km, and cells on
+        the outermost rows and columns are not used. There is no distance limit
+        and no connectivity check, so a cell far away, across a narrow peninsula
+        or on an island can be picked. Several of the cells can also face the
+        same ocean cell. Look at the result with ``plot_locations``. A cell used
+        by another river is skipped. Rivers in ``spread_cells`` are placed last, in
+        order of name, so a river that shares its own cell with an unspread river,
+        or with a spread river that comes first, does not get that cell.
     coast_snap_buffer_km : float, optional
         Maximum distance (in km) between a river mouth and the nearest
         coastal grid cell. River stations farther than this threshold are
@@ -601,7 +678,10 @@ class RiverForcing:
         Minimum time-mean discharge (m3/s); rivers below it are kept with
         zero discharge. Defaults to ``None``, which uses the source dataset's
         ``MIN_DISCHARGE_M3S`` (1.0 m3/s for GloFAS, disabled for Dai). Set to
-        0 to disable.
+        0 to disable. Rivers that share a cell are judged by their combined
+        discharge, also when one of them is in ``spread_cells``. If all but one of
+        them are, that one counts with its discharge into all of its cells, except
+        those it shares with another river that is not in ``spread_cells``.
     convention : {"ucla", "myroms"}, optional
         ROMS version the river forcing is written for. ``"myroms"`` writes the point
         sources read by myroms (https://www.myroms.org), following ``frc_rivers.cdl``;
@@ -655,7 +735,7 @@ class RiverForcing:
 
     surface_forcing_source: RawDataSource | None = None
     """ERA5 source dict used to sample air temperature at each river's
-    injection point(s) and derive river temperature. See class docstring for
+    cell(s) in ``indices`` and derive river temperature. See class docstring for
     climatology behavior. When ``None``, river temperature keeps its flat
     default."""
 
@@ -670,6 +750,11 @@ class RiverForcing:
     If not provided during initialization, it will be automatically determined based on
     the grid and the source dataset.
     """
+    spread_cells: dict[str, int] | None = None
+    """River names mapped to the number of coastal land cells near the river's
+    cell in ``indices`` to spread its discharge over, with equal flux through
+    every wet face. ``None`` spreads no river."""
+
     ds: xr.Dataset = field(init=False, repr=False)
     """An xarray Dataset containing post-processed variables ready for input into
     ROMS."""
@@ -765,6 +850,8 @@ class RiverForcing:
             )
             data.extract_named_rivers(source_indices)
 
+        # fail before building the forcing if `spread_cells` cannot be applied
+        self._placement()
         ds = self._create_river_forcing(data)
         ds = self._handle_overlapping_rivers(ds)
         # Largest rivers first, by a time-independent size, so the order and
@@ -838,6 +925,7 @@ class RiverForcing:
                 self.source["name"] if self.source is not None else None
             )
         self._validate_indices()
+        self._validate_spread_cells()
         self.surface_forcing_source = self._normalized_surface_forcing_source()
 
     def _normalized_source(self) -> RawDataSource:
@@ -987,6 +1075,22 @@ class RiverForcing:
                 )
             seen_tuples.add(idx_pair)
 
+    def _validate_spread_cells(self) -> None:
+        """Validate the types in a provided ``spread_cells`` mapping, if any."""
+        if self.spread_cells is None:
+            return
+        if not isinstance(self.spread_cells, dict):
+            raise ValueError("`spread_cells` must be a dictionary.")
+
+        for river_name, n in self.spread_cells.items():
+            if not isinstance(river_name, str):
+                raise ValueError(f"River name `{river_name}` must be a string.")
+            if type(n) is not int or n < 1:
+                raise ValueError(
+                    f"`spread_cells` for river `{river_name}` must be an int of "
+                    f"at least 1, but got {n!r}."
+                )
+
     def _get_data(self) -> RiverDataset:
         """Instantiate the discharge dataset for the configured ``source``.
 
@@ -1072,7 +1176,10 @@ class RiverForcing:
     def _get_river_sample_coords(
         self, river_names: list[str]
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return mean lat/lon at each river's coastal injection point(s)."""
+        """Return mean lat/lon of each river's cell(s) in ``self.indices``, which
+        for a river in ``spread_cells`` is its own cell, not the ones it is spread
+        over.
+        """
         if self.indices is None:
             raise RuntimeError("River indices are not set.")
         indices = self.indices
@@ -1418,7 +1525,7 @@ class RiverForcing:
     def _sample_dynamic_concentrations(
         self, ds: xr.Dataset, bgc_data: RiverBGCDataset
     ) -> dict[str, xr.DataArray]:
-        """Sample the BGC source at each river's coastal injection point(s)."""
+        """Sample the BGC source at each river's cell(s) in ``self.indices``."""
         river_names = [str(name) for name in ds.river_name.values]
         lons, lats = self._get_river_sample_coords(river_names)
         return bgc_data.forcing_concentrations(
@@ -1745,29 +1852,82 @@ class RiverForcing:
         ds_updated.attrs = ds.attrs
         return ds_updated
 
+    def _placement(self) -> dict[str, dict[tuple[int, int], float]]:
+        """For each river in ``self.indices``: the grid cells it enters through,
+        each mapped to the share of the river's volume placed there.
+
+        A river's volume is split evenly over its cells in ``self.indices``,
+        except for a river in ``spread_cells``, which is spread from its one cell
+        there (``_spread_over_nearest_cells``), in order of river name.
+
+        Raises
+        ------
+        ValueError
+            If ``spread_cells`` names an unknown river or a river with more than
+            one cell, or there are too few free cells.
+        """
+        assert self.indices is not None
+        placement = {
+            name: {cell: 1 / len(cells) for cell in cells}
+            for name, cells in self.indices.items()
+        }
+        if not self.spread_cells:
+            return placement
+
+        unknown = sorted(set(self.spread_cells) - set(self.indices))
+        if unknown:
+            raise ValueError(
+                f"Unknown river(s) in `spread_cells`: {', '.join(unknown)}. "
+                f"Name the river itself, not a merged `{OVERLAP_RIVER_PREFIX}*` river. "
+                f"Available rivers: {', '.join(sorted(self.indices))}."
+            )
+        faces = count_wet_faces(
+            self.grid.ds.mask_rho.values, interior_only=self.convention == "myroms"
+        )
+        for name in self.spread_cells:
+            if len(self.indices[name]) > 1:
+                raise ValueError(
+                    f"River `{name}` is in `spread_cells` but has "
+                    f"{len(self.indices[name])} cells in `indices`. Give it one "
+                    "origin cell or drop it from `spread_cells`."
+                )
+        origins = {name: self.indices[name][0] for name in self.spread_cells}
+        taken = {
+            cell
+            for name, cells in self.indices.items()
+            if name not in origins
+            for cell in cells
+        }
+        for name, n in sorted(self.spread_cells.items()):
+            # the origin of another spread river is free only if it is also this one's
+            other_origins = set(origins.values()) - {origins[name]}
+            placement[name] = _spread_over_nearest_cells(
+                faces, origins[name], n, taken | other_origins, name
+            )
+            taken |= placement[name].keys()
+        return placement
+
     def _source_volume_fraction(self) -> TSourceVolumeFraction:
         """For each river in ``self.indices``: its grid cells and, per cell, the
         fraction of each source river's volume placed there.
 
-        A source river with ``n`` cells places ``1/n`` of its volume on each; a
-        cell shared by several sources belongs to their ``overlap_*`` river.
-        Volume scaling, merged volumes, placement fractions and sort keys all
-        derive from this.
+        A source river places on each of its cells the share given by
+        ``_placement``; a cell shared by several sources belongs to their
+        ``overlap_*`` river. Volume scaling, merged volumes, placement fractions
+        and sort keys all derive from this.
         """
-        assert self.indices is not None
+        placement = self._placement()
         overlap_names = {
-            name for name in self.indices if name.startswith(OVERLAP_RIVER_PREFIX)
+            name for name in placement if name.startswith(OVERLAP_RIVER_PREFIX)
         }
-        owners = {
-            tuple(cell): name for name in overlap_names for cell in self.indices[name]
-        }
-        src_fraction: TSourceVolumeFraction = {name: {} for name in self.indices}
-        for src, cells in self.indices.items():
+        owners = {cell: name for name in overlap_names for cell in placement[name]}
+        src_fraction: TSourceVolumeFraction = {name: {} for name in placement}
+        for src, shares in placement.items():
             if src in overlap_names:
                 continue
-            for cell in map(tuple, cells):
+            for cell, share in shares.items():
                 owner = owners.get(cell, src)
-                src_fraction[owner].setdefault(cell, {})[src] = 1 / len(cells)
+                src_fraction[owner].setdefault(cell, {})[src] = share
         return src_fraction
 
     def _static_sort_keys(self, names: list[str], size: dict[str, float]) -> np.ndarray:
@@ -1808,13 +1968,18 @@ class RiverForcing:
         """Set ``river_volume`` to 0 for rivers whose ``mean_discharge`` is below
         the resolved min-discharge floor (see ``_resolve_min_discharge``).
 
-        Rivers keep their IDs and grid cells.
+        Rivers that share a cell are judged on their summed discharge, also when one
+        of them is spread away from it (``_mean_discharge_at_origin``). Rivers keep
+        their IDs and grid cells.
         """
         min_discharge = self._resolve_min_discharge(data)
         if min_discharge is None:
             return ds
 
-        low = (mean_discharge < min_discharge) & (mean_discharge > 0)
+        judged = self._mean_discharge_at_origin(
+            [str(n) for n in ds.river_name.values], mean_discharge
+        )
+        low = (judged < min_discharge) & (mean_discharge > 0)
         if low.any():
             logging.info(
                 "Zeroing discharge of %d river(s) with mean discharge below %.2f m3/s.",
@@ -1827,6 +1992,35 @@ class RiverForcing:
             )
             ds["river_volume"].attrs = attrs
         return ds
+
+    def _mean_discharge_at_origin(
+        self, names: list[str], mean_discharge: np.ndarray
+    ) -> np.ndarray:
+        """``mean_discharge`` of each river in ``names``, but rivers that share the
+        origin cell of a river in ``spread_cells`` each get their summed discharge.
+
+        If only one river on the origin is not in ``spread_cells``, it counts with
+        its discharge into all of its cells, except those it shares with another
+        river that is not in ``spread_cells``. If several are not, only their
+        ``overlap_*`` river counts, as without ``spread_cells``. Missing values are
+        skipped.
+        """
+        if not self.spread_cells:
+            return mean_discharge
+
+        assert self.indices is not None
+        origins = {name: self.indices[name][0] for name in self.spread_cells}
+        src_fraction = self._source_volume_fraction()
+        judged = mean_discharge.copy()
+        for origin in set(origins.values()):
+            at_origin = [
+                origins.get(name) == origin or origin in src_fraction[name]
+                for name in names
+            ]
+            judged[at_origin] = np.maximum(
+                judged[at_origin], np.nansum(mean_discharge[at_origin])
+            )
+        return judged
 
     @staticmethod
     def _reindex_nriver(ds: xr.Dataset) -> xr.Dataset:
@@ -1857,8 +2051,8 @@ class RiverForcing:
         index_to_rivers: TRiverIndex = defaultdict(list)
 
         # Collect all index pairs used by multiple rivers
-        for river_name, index_list in self.indices.items():
-            for idx_pair in index_list:
+        for river_name, cells in self._placement().items():
+            for idx_pair in cells:
                 index_to_rivers[idx_pair].append(river_name)
 
         overlapping_rivers = {
@@ -1992,12 +2186,12 @@ class RiverForcing:
         """Adds river location indices to the dataset as the "river_index" and
         "river_fraction" variables.
 
-        This method creates new "river_index" and "river_fraction" variables using river station indices
-        from `self.indices` and assigns them to the dataset. Builds numpy arrays first and wraps in
-        xr.DataArray at the end, avoiding repeated xarray indexing overhead in the assignment loop.
+        Builds numpy arrays first and wraps in xr.DataArray at the end, avoiding repeated
+        xarray indexing overhead in the assignment loop.
 
-        Each river spreads its volume evenly over its cells in
-        ``_source_volume_fraction``; a river with no cells there is not placed.
+        Each river's volume is divided over its cells in
+        ``_source_volume_fraction`` in proportion to the shares placed there; a
+        river with no cells there is not placed.
 
         Parameters
         ----------
@@ -2018,13 +2212,14 @@ class RiverForcing:
         src_fraction = self._source_volume_fraction()
 
         for river_name, nriver_val in zip(river_names, nriver_vals):
-            cells = src_fraction[str(river_name)]
-            if not cells:
-                continue
-            cell_fraction = 1.0 / len(cells)
-            for eta_index, xi_index in cells:
+            shares = {
+                cell: sum(members.values())
+                for cell, members in src_fraction[str(river_name)].items()
+            }
+            total = sum(shares.values())
+            for (eta_index, xi_index), share in shares.items():
                 river_index_arr[eta_index, xi_index] = nriver_val
-                river_fraction_arr[eta_index, xi_index] = cell_fraction
+                river_fraction_arr[eta_index, xi_index] = share / total
 
         river_index = xr.DataArray(
             river_index_arr,
@@ -2236,10 +2431,11 @@ class RiverForcing:
         fig, ax = plt.subplots(1, 1, figsize=(5, 5), subplot_kw={"projection": trans})
         plot_2d_horizontal_field(field, kwargs=kwargs, ax=ax, add_colorbar=False)
 
+        placement = self._placement()
         points: dict[str, dict] = {}
         for name in river_names:
-            if name in self.indices:
-                for i, (eta_index, xi_index) in enumerate(self.indices[name]):
+            if name in placement:
+                for i, (eta_index, xi_index) in enumerate(placement[name]):
                     lon = self.grid.ds.lon_rho[eta_index, xi_index].item()
                     lat = self.grid.ds.lat_rho[eta_index, xi_index].item()
                     key = name if i == 0 else f"_{name}_{i}"

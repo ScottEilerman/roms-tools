@@ -122,9 +122,9 @@ check-json, check-yaml, debug-statements, mixed-line-ending, `absolufy-imports`,
 - An uninstalled checkout reports version `9999`, and that string lands in YAML
   headers.
 - River forcing puts a river's whole discharge into one coastline cell unless
-  you pass `RiverForcing(indices=...)`, which includes only the rivers you
-  name. See the `indices` entry in the `RiverForcing` docstring before running
-  high-resolution domains.
+  you pass `RiverForcing(spread_cells=...)` or spread it by hand with
+  `indices=...`, which includes only the rivers you name. See both entries in
+  the `RiverForcing` docstring before running high-resolution domains.
 
 ## Related repositories
 
