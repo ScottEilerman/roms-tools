@@ -372,7 +372,11 @@ def test_transfer_role_labels_dic_difference_as_excess_dic(
         "Excess DIC, including carbon received from a child domain"
     )
     assert "not its air-sea CO2 uptake" in transfer.attrs["description"]
-    assert "cdr_carbon_uptake_from_flux" in transfer.attrs["description"]
+    # `UpscaledCDR` copies the text to a file where this name is the total.
+    assert (
+        "the domain's own flux-based value "
+        "(cdr_carbon_uptake_from_flux in the metrics of that domain alone)"
+    ) in transfer.attrs["description"]
     # Only the label depends on the role.
     assert {k for k in transfer.attrs if transfer.attrs[k] != release.attrs[k]} == {
         "long_name",
