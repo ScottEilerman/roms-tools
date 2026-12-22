@@ -538,7 +538,34 @@ class TestCDRForcingDatasetBuilder:
                 ds.cdr_trcflx.isel(ncdr=ncdr_index, ntracers=i), expected.values
             )
 
-    def test_build_with_multiple_volume_releases(self):
+    @pytest.mark.parametrize(
+        "time_interpolation, expected_volume_fluxes, expected_dics",
+        [
+            # each record held until the release's next one
+            (
+                False,
+                ([1.0, 1.0, 2.0, 2.0, 3.0, 0.0], [0.0, 2.0, 2.0, 4.0, 10.0, 0.0]),
+                (
+                    [10.0, 10.0, 20.0, 20.0, 30.0, 30.0],
+                    [20.0, 20.0, 20.0, 40.0, 100.0, 100.0],
+                ),
+            ),
+            # linear between the release's records
+            (
+                True,
+                ([1.0, 1.5, 2.0, 2.5, 3.0, 0.0], [0.0, 2.0, 3.0, 4.0, 10.0, 0.0]),
+                (
+                    [10.0, 15.0, 20.0, 25.0, 30.0, 30.0],
+                    [20.0, 20.0, 30.0, 40.0, 100.0, 100.0],
+                ),
+            ),
+        ],
+    )
+    def test_build_with_multiple_volume_releases(
+        self, time_interpolation, expected_volume_fluxes, expected_dics
+    ):
+        self.first_volume_release.time_interpolation = time_interpolation
+        self.second_volume_release.time_interpolation = time_interpolation
         builder = CDRForcingDatasetBuilder(
             releases=[self.first_volume_release, self.second_volume_release],
             model_reference_date=datetime(2000, 1, 1),
@@ -569,42 +596,42 @@ class TestCDRForcingDatasetBuilder:
             ds["time"].values, np.array(expected_times, dtype="datetime64[ns]")
         )
 
-        # Volume flux values first release
-        ncdr_index = 0
-        expected_volume_fluxes = [1.0, 1.5, 2.0, 2.5, 3.0, 0.0]
-        assert np.allclose(
-            ds["cdr_volume"].isel(ncdr=ncdr_index).values,
-            np.array(expected_volume_fluxes),
-        )
-
-        # Volume flux values second release
-        ncdr_index = 1
-        expected_volume_fluxes = [0.0, 2.0, 3.0, 4.0, 10.0, 0.0]
-        assert np.allclose(
-            ds["cdr_volume"].isel(ncdr=ncdr_index).values,
-            np.array(expected_volume_fluxes),
-        )
-
-        # Tracer concentration values first release
-        ncdr_index = 0
         dic_index = 9
+        for ncdr in range(num_releases):
+            assert np.allclose(
+                ds["cdr_volume"].isel(ncdr=ncdr).values, expected_volume_fluxes[ncdr]
+            )
+            assert np.allclose(
+                ds["cdr_tracer"].isel(ncdr=ncdr, ntracers=dic_index).values,
+                expected_dics[ncdr],
+            )
 
-        expected_dics = [10.0, 15.0, 20.0, 25.0, 30.0, 30.0]
-        assert np.allclose(
-            ds["cdr_tracer"].isel(ncdr=ncdr_index, ntracers=dic_index).values,
-            np.array(expected_dics),
-        )
-
-        # Tracer concentration values second release
-        ncdr_index = 1
-
-        expected_dics = [20.0, 20.0, 30.0, 40.0, 100.0, 100.0]
-        assert np.allclose(
-            ds["cdr_tracer"].isel(ncdr=ncdr_index, ntracers=dic_index).values,
-            np.array(expected_dics),
-        )
-
-    def test_build_with_multiple_tracer_perturbations(self):
+    @pytest.mark.parametrize(
+        "time_interpolation, expected_dics",
+        [
+            # each record held until the release's next one
+            (
+                False,
+                (
+                    [10.0, 10.0, 20.0, 20.0, 30.0, 0.0],
+                    [0.0, 20.0, 20.0, 40.0, 100.0, 0.0],
+                ),
+            ),
+            # linear between the release's records
+            (
+                True,
+                (
+                    [10.0, 15.0, 20.0, 25.0, 30.0, 0.0],
+                    [0.0, 20.0, 30.0, 40.0, 100.0, 0.0],
+                ),
+            ),
+        ],
+    )
+    def test_build_with_multiple_tracer_perturbations(
+        self, time_interpolation, expected_dics
+    ):
+        self.first_tracer_perturbation.time_interpolation = time_interpolation
+        self.second_tracer_perturbation.time_interpolation = time_interpolation
         builder = CDRForcingDatasetBuilder(
             releases=[self.first_tracer_perturbation, self.second_tracer_perturbation],
             model_reference_date=datetime(2000, 1, 1),
@@ -635,24 +662,80 @@ class TestCDRForcingDatasetBuilder:
             ds["time"].values, np.array(expected_times, dtype="datetime64[ns]")
         )
 
-        # Tracer flux values first release
-        ncdr_index = 0
         dic_index = 9
+        for ncdr in range(num_releases):
+            assert np.allclose(
+                ds["cdr_trcflx"].isel(ncdr=ncdr, ntracers=dic_index).values,
+                expected_dics[ncdr],
+            )
 
-        expected_dics = [10.0, 15.0, 20.0, 25.0, 30.0, 0.0]
-        assert np.allclose(
-            ds["cdr_trcflx"].isel(ncdr=ncdr_index, ntracers=dic_index).values,
-            np.array(expected_dics),
+    @pytest.mark.parametrize("time_interpolation", [False, True])
+    @pytest.mark.parametrize("release_type", list(ReleaseType))
+    def test_shared_times_keep_each_release_own_records(
+        self, release_type, time_interpolation
+    ):
+        """Releases that all share their times need no reading between records: the
+        dataset holds each release's own values, whichever rule applies.
+        """
+        times = [self.start_time, datetime(2022, 3, 1), self.end_time]
+        series = {"a": [1.0, 0.3, 0.0], "b": [0.0, 7.0, 0.1]}
+        if release_type == ReleaseType.volume:
+            releases = [
+                VolumeRelease(
+                    name=name,
+                    lat=66.0,
+                    lon=-25.0,
+                    depth=50.0,
+                    times=times,
+                    volume_fluxes=values,
+                    tracer_concentrations={"DIC": values[::-1]},
+                    time_interpolation=time_interpolation,
+                )
+                for name, values in series.items()
+            ]
+        else:
+            releases = [
+                TracerPerturbation(
+                    name=name,
+                    lat=66.0,
+                    lon=-25.0,
+                    depth=50.0,
+                    times=times,
+                    tracer_fluxes={"DIC": values},
+                    time_interpolation=time_interpolation,
+                )
+                for name, values in series.items()
+            ]
+        ds = CDRForcing(
+            start_time=self.start_time, end_time=self.end_time, releases=releases
+        ).ds
+        assert list(ds["time"].values) == list(np.array(times, dtype="datetime64[ns]"))
+        for ncdr, values in enumerate(series.values()):
+            if release_type == ReleaseType.volume:
+                assert ds["cdr_volume"].isel(ncdr=ncdr).values.tolist() == values
+                dic = ds["cdr_tracer"].isel(ncdr=ncdr, ntracers=9).values
+                assert dic.tolist() == values[::-1]
+            else:
+                dic = ds["cdr_trcflx"].isel(ncdr=ncdr, ntracers=9).values
+                assert dic.tolist() == values
+
+    def test_release_that_does_not_span_the_file_times_raises(self):
+        """A release with no record yet has no value to hold."""
+        late = TracerPerturbation(
+            name="late",
+            lat=66.0,
+            lon=-25.0,
+            depth=50.0,
+            times=[datetime(2022, 2, 1), self.end_time],
+            tracer_fluxes={"DIC": [1.0, 0.0]},
         )
-
-        # Tracer flux values second release
-        ncdr_index = 1
-
-        expected_dics = [0.0, 20.0, 30.0, 40.0, 100.0, 0.0]
-        assert np.allclose(
-            ds["cdr_trcflx"].isel(ncdr=ncdr_index, ntracers=dic_index).values,
-            np.array(expected_dics),
+        builder = CDRForcingDatasetBuilder(
+            releases=[self.first_tracer_perturbation, late],
+            model_reference_date=datetime(2000, 1, 1),
+            release_type=ReleaseType.tracer_perturbation,
         )
+        with pytest.raises(ValueError, match="No record at or before"):
+            builder.build()
 
 
 class TestCDRForcing:
@@ -1063,6 +1146,105 @@ class TestCDRForcing:
         assert np.all(np.isfinite(data_numeric.values)), (
             "Some values are not finite numbers"
         )
+
+
+class TestTotalsFromDataset:
+    """``compute_total_cdr_source`` totals the dataset ROMS reads, sampled at the
+    ROMS time stamps and held over each step.
+    """
+
+    start = datetime(2020, 1, 1)
+    end = datetime(2020, 1, 11)
+
+    def forcing(self, release_type, *series, time_interpolation):
+        """One release per ``(day offsets, fluxes, concentrations)``."""
+        releases = []
+        for i, (days, fluxes, concentrations) in enumerate(series):
+            common = {
+                "name": f"r{i}",
+                "lat": 0.0,
+                "lon": 0.0,
+                "depth": 100.0,
+                "times": [self.start + timedelta(days=day) for day in days],
+                "time_interpolation": time_interpolation,
+            }
+            if release_type == "volume":
+                releases.append(
+                    VolumeRelease(
+                        **common,
+                        volume_fluxes=fluxes,
+                        tracer_concentrations={"DIC": concentrations},
+                    )
+                )
+            else:
+                releases.append(
+                    TracerPerturbation(**common, tracer_fluxes={"DIC": fluxes})
+                )
+        return CDRForcing(start_time=self.start, end_time=self.end, releases=releases)
+
+    @pytest.mark.parametrize("release_type", ["volume", "tracer"])
+    @pytest.mark.parametrize("time_interpolation", [False, True])
+    def test_constant_flux(self, release_type, time_interpolation):
+        cdr = self.forcing(
+            release_type, ([0, 10], 2.0, 3.0), time_interpolation=time_interpolation
+        )
+        totals = cdr.compute_total_cdr_source(dt=5 * 86400)
+        expected = 2.0 * 10 * 86400 * (3.0 if release_type == "volume" else 1.0)
+        assert totals.loc["r0", "DIC"] == pytest.approx(expected)
+
+    @pytest.mark.parametrize("release_type", ["volume", "tracer"])
+    @pytest.mark.parametrize("time_interpolation", [False, True])
+    def test_records_on_the_time_stamps(self, release_type, time_interpolation):
+        fluxes, concentrations = [1.0, 3.0, 5.0], [1.0, 2.0, 1.0]
+        cdr = self.forcing(
+            release_type,
+            ([0, 5, 10], fluxes, concentrations),
+            time_interpolation=time_interpolation,
+        )
+        totals = cdr.compute_total_cdr_source(dt=5 * 86400)
+        rates = [1.0, 6.0] if release_type == "volume" else [1.0, 3.0]
+        assert totals.loc["r0", "DIC"] == pytest.approx(sum(rates) * 5 * 86400)
+
+    @pytest.mark.parametrize(
+        "release_type, time_interpolation, rates",
+        [
+            # stamps at 0, 2.5, 5 and 7.5 days; records at 0, 1, 3, 6 and 10 days
+            ("tracer", False, [1.0, 2.0, 3.0, 4.0]),
+            ("tracer", True, [1.0, 2.75, 3 + 2 / 3, 4.375]),
+            ("volume", False, [1.0, 2.0 * 1.5, 3.0 * 2.0, 4.0 * 2.5]),
+            # ROMS interpolates the volume flux and the concentration, then
+            # multiplies them
+            (
+                "volume",
+                True,
+                [1.0, 2.75 * 1.875, (3 + 2 / 3) * (2 + 1 / 3), 4.375 * 1.9375],
+            ),
+        ],
+    )
+    def test_records_between_the_time_stamps(
+        self, release_type, time_interpolation, rates
+    ):
+        cdr = self.forcing(
+            release_type,
+            ([0, 1, 3, 6, 10], [1.0, 2.0, 3.0, 4.0, 5.0], [1.0, 1.5, 2.0, 2.5, 1.0]),
+            time_interpolation=time_interpolation,
+        )
+        totals = cdr.compute_total_cdr_source(dt=2.5 * 86400)
+        assert totals.loc["r0", "DIC"] == pytest.approx(sum(rates) * 2.5 * 86400)
+
+    def test_reads_the_dataset_not_the_releases(self):
+        """A dataset that does not hold the release's amount shows in the totals."""
+        cdr = self.forcing(
+            "tracer", ([2, 4], [1.0, 0.0], None), time_interpolation=False
+        )
+        assert cdr.compute_total_cdr_source(dt=3600).loc["r0", "DIC"] == 2 * 86400
+        cdr.ds["cdr_trcflx"][:] *= 3
+        assert cdr.compute_total_cdr_source(dt=3600).loc["r0", "DIC"] == 6 * 86400
+
+    def test_window_shorter_than_one_step_raises(self):
+        cdr = self.forcing("tracer", ([0, 10], 1.0, None), time_interpolation=False)
+        with pytest.raises(ValueError, match="at least two ROMS time stamps"):
+            cdr.compute_total_cdr_source(dt=11 * 86400)
 
 
 class TestCdrLiteForcing:
