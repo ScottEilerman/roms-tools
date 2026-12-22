@@ -1,5 +1,7 @@
 import logging
+from unittest.mock import patch
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import xarray as xr
@@ -12,6 +14,7 @@ from roms_tools.analysis.cdr_analysis import (
     _validate_uptake_efficiency,
     compute_cdr_metrics,
 )
+from roms_tools.plot import plot_uptake_efficiency
 
 
 @pytest.fixture
@@ -389,6 +392,37 @@ def test_release_role_dic_difference_label(minimal_ds, minimal_grid_ds):
         "units": "tonnes CO2",
         "description": "CO2-equivalent mass from the volume-integrated DIC difference",
     }
+
+
+@pytest.mark.parametrize("role", ["transfer", "release", None])
+def test_plot_legend_by_role(role, transfer_ds, minimal_ds, minimal_grid_ds):
+    if role == "transfer":
+        ds_cdr = compute_cdr_metrics(transfer_ds, minimal_grid_ds, source_role=role)
+        expected = ds_cdr["cdr_carbon_uptake_from_DIC_difference"].attrs["long_name"]
+    else:
+        ds_cdr = compute_cdr_metrics(minimal_ds, minimal_grid_ds)
+        expected = r"CO$_2$ uptake (DIC difference)"
+    if role is None:
+        del ds_cdr.attrs["cdr_source_role"]
+
+    with patch("matplotlib.pyplot.show"):
+        plot_uptake_efficiency(ds_cdr)
+    ax_eff, ax_mass = plt.gcf().axes
+    legend = [text.get_text() for text in ax_eff.get_legend().get_texts()]
+    dic_line = ax_mass.get_lines()[1]
+    ylabel = ax_mass.get_ylabel()
+    plt.close("all")
+
+    assert legend == [
+        r"CDR efficiency (CO$_2$ flux)",
+        "CDR efficiency (DIC difference)",
+        r"CO$_2$ uptake (flux)",
+        expected,
+    ]
+    assert ylabel == r"CO$_2$ uptake (tonnes CO$_2$)"
+    np.testing.assert_array_equal(
+        dic_line.get_ydata(), ds_cdr["cdr_carbon_uptake_from_DIC_difference"]
+    )
 
 
 def test_release_role_rejects_transfer_signs(transfer_ds, minimal_grid_ds):
