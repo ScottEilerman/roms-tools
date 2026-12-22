@@ -2453,13 +2453,14 @@ def test_myroms_convention_errors(myroms_kwargs):
 @pytest.mark.parametrize(
     "interior_only,expected",
     [
-        (False, [[0, 0, 2, 0], [2, 1, 2, 0], [0, 3, 0, 0], [0, 0, 0, 0]]),
+        (False, [[0, 0, 2, 0], [2, 1, 2, 0], [0, 3, 0, 3], [0, 0, 0, 0]]),
         (True, [[0, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0]]),
     ],
 )
 def test_count_wet_faces(interior_only, expected):
+    # land cell (2, 3) is on the edge, next to the interior ocean cell (2, 2)
     mask = np.array(
-        [[1, 1, 0, 1], [0, 0, 0, 1], [1, 0, 1, 1], [1, 1, 1, 1]], dtype=float
+        [[1, 1, 0, 1], [0, 0, 0, 1], [1, 0, 1, 0], [1, 1, 1, 1]], dtype=float
     )
 
     faces = count_wet_faces(mask, interior_only=interior_only)
@@ -2472,18 +2473,19 @@ def test_count_wet_faces(interior_only, expected):
 
 def test_spread_over_nearest_cells():
     faces = np.zeros((5, 5), dtype=int)
-    faces[0, 2] = 4  # nearest neighbor of the origin, but on the edge
-    faces[1, 1] = 1  # taken
-    faces[1, 2] = 2  # the origin
+    faces[4, 2] = 4  # nearest neighbor of the origin, but on the edge
+    faces[3, 1] = 1  # taken
+    faces[3, 2] = 2  # the origin
     faces[2, 2] = 1
     faces[2, 1] = 3  # as far as (2, 3), and first in (eta, xi) order
     faces[2, 3] = 1
+    faces[1, 2] = 1  # first in (eta, xi) order, but the farthest
 
-    cells = _spread_over_nearest_cells(faces, (1, 2), 3, {(1, 1)}, "x")
+    cells = _spread_over_nearest_cells(faces, (3, 2), 3, {(3, 1)}, "x")
 
-    assert cells == {(1, 2): 2 / 6, (2, 2): 1 / 6, (2, 1): 3 / 6}
-    with pytest.raises(ValueError, match="river `x`: found 4 .* asks for 5"):
-        _spread_over_nearest_cells(faces, (1, 2), 5, {(1, 1)}, "x")
+    assert cells == {(3, 2): 2 / 6, (2, 2): 1 / 6, (2, 1): 3 / 6}
+    with pytest.raises(ValueError, match="river `x`: found 5 .* asks for 6"):
+        _spread_over_nearest_cells(faces, (3, 2), 6, {(3, 1)}, "x")
 
 
 class TestRiverForcingSpreadCells:
@@ -2604,10 +2606,97 @@ class TestRiverForcingSpreadCells:
             self.cells_of(first, "Thjorsa")
         )
 
+    def test_spread_river_leaves_origin_of_another(self, iceland_test_grid):
+        rf = self.build(
+            iceland_test_grid,
+            {"Thjorsa": [(7, 6)], "Bruara": [(8, 6)]},
+            spread_cells={"Thjorsa": 1, "Bruara": 2},
+        )
+
+        # "Bruara" is placed first, and (7, 6) is the nearest cell to its own
+        assert set(self.cells_of(rf, "Bruara")) == {(8, 6), (7, 7)}
+        assert set(self.cells_of(rf, "Thjorsa")) == {(7, 6)}
+
+    def test_two_spread_rivers_with_one_origin(self, iceland_test_grid):
+        rf = self.build(
+            iceland_test_grid,
+            {"Thjorsa": [(8, 6)], "Bruara": [(8, 6)]},
+            spread_cells={"Thjorsa": 2, "Bruara": 2},
+        )
+
+        # no other river uses the shared cell, so the first by name gets it
+        assert set(self.cells_of(rf, "Bruara")) == {(8, 6), (7, 6)}
+        assert set(self.cells_of(rf, "Thjorsa")) == {(7, 7), (9, 5)}
+
+    @pytest.mark.parametrize(
+        "spread_cells", [{"Thjorsa": 4}, {"Bruara": 4}, {"Bruara": 2, "Thjorsa": 2}]
+    )
+    def test_minimum_discharge_ignores_spreading(self, iceland_test_grid, spread_cells):
+        """The same discharge is zeroed as without spreading: "Bruara" and "Thjorsa"
+        share a cell and are each below the minimum, but not together.
+        """
+        indices = {
+            "Thjorsa": [(8, 6)],
+            "Bruara": [(8, 6)],
+            "Svarta": [(12, 9)],
+        }
+        base = self.build(iceland_test_grid, indices, min_discharge_m3s=390.0)
+        spread = self.build(
+            iceland_test_grid,
+            indices,
+            min_discharge_m3s=390.0,
+            spread_cells=spread_cells,
+        )
+
+        volume = spread.ds.river_volume.mean("river_time").values
+        kept = dict(zip(spread.ds.river_name.values, volume > 0))
+        assert kept == {"Thjorsa": True, "Bruara": True, "Svarta": False}
+        assert volume.max() < 390
+        np.testing.assert_allclose(
+            self.discharge(spread), self.discharge(base), rtol=1e-6
+        )
+
+    def test_summed_discharge_skips_missing_values(self, iceland_test_grid):
+        """A river without data does not hide the discharge of the others."""
+        rf = self.build(
+            iceland_test_grid,
+            {"Thjorsa": [(8, 6)], "Bruara": [(8, 6)], "Svarta": [(12, 9)]},
+            spread_cells={"Thjorsa": 3},
+        )
+
+        judged = rf._mean_discharge_at_origin(
+            ["Thjorsa", "Bruara", "Svarta"], np.array([np.nan, 5.0, 2.0])
+        )
+        np.testing.assert_array_equal(judged, [np.nan, 5.0, 2.0])
+
+    def test_minimum_discharge_of_partly_shared_river(self, iceland_test_grid):
+        """Only the river on the origin cell counts together with the spread river,
+        not what its members put on their other cells.
+        """
+        rf = self.build(
+            iceland_test_grid,
+            {
+                "Thjorsa": [(8, 6)],
+                "Bruara": [(8, 6), (12, 9)],
+                "Svarta": [(8, 6)],
+            },
+            min_discharge_m3s=100.0,
+            spread_cells={"Thjorsa": 3},
+        )
+
+        volume = rf.ds.river_volume.mean("river_time").values
+        kept = dict(zip(rf.ds.river_name.values, volume > 0))
+        assert kept["overlap_Bruara"]
+        assert not kept["Bruara"]
+
     @pytest.mark.parametrize(
         "indices,kwargs",
         [
             (None, {"spread_cells": {"Thjorsa": 4, "JkulsFjll": 2}}),
+            (
+                {"Thjorsa": [(8, 6)], "Bruara": [(8, 6)]},
+                {"spread_cells": {"Thjorsa": 2, "Bruara": 2}},
+            ),
             # "Svarta" sits on a cell that would be picked and is below the minimum
             (
                 {"JkulsFjll": [(11, 12)], "Svarta": [(11, 11)]},
@@ -2644,6 +2733,7 @@ class TestRiverForcingSpreadCells:
             iceland_test_grid, single_cell_indices, spread_cells={"JkulsFjll": 4}
         )
 
+        assert self.cells_of(spread, "JkulsFjll") != self.cells_of(base, "JkulsFjll")
         np.testing.assert_array_equal(
             spread._get_river_sample_coords(["JkulsFjll"]),
             base._get_river_sample_coords(["JkulsFjll"]),
@@ -2671,15 +2761,21 @@ class TestRiverForcingSpreadCells:
         [
             (["JkulsFjll"], "`spread_cells` must be a dictionary"),
             ({1: 2}, "River name `1` must be a string"),
-            ({"JkulsFjll": 0}, "integer of at least 1"),
-            ({"JkulsFjll": -1}, "integer of at least 1"),
-            ({"JkulsFjll": True}, "integer of at least 1"),
-            ({"JkulsFjll": 2.0}, "integer of at least 1"),
+            ({"JkulsFjll": 0}, "must be an int of at least 1"),
+            ({"JkulsFjll": -1}, "must be an int of at least 1"),
+            ({"JkulsFjll": True}, "must be an int of at least 1"),
+            ({"JkulsFjll": 2.0}, "must be an int of at least 1"),
+            ({"JkulsFjll": np.int64(2)}, "must be an int of at least 1"),
             ({"fake": 2}, "Unknown river.*fake.*Available rivers: .*JkulsFjll"),
+            ({"overlap_Bruara": 2}, "Unknown river.*not a merged `overlap_"),
             ({"Svarta": 2}, "River `Svarta` is in `spread_cells` but has 3 cells"),
             ({"JkulsFjll": 1000}, "Cannot spread river `JkulsFjll`"),
         ],
     )
-    def test_errors(self, iceland_test_grid, multi_cell_indices, spread_cells, match):
+    def test_errors(
+        self, iceland_test_grid, multi_cell_indices, monkeypatch, spread_cells, match
+    ):
+        # raised before the forcing is built
+        monkeypatch.setattr(RiverForcing, "_create_river_forcing", None)
         with pytest.raises(ValueError, match=match):
             self.build(iceland_test_grid, multi_cell_indices, spread_cells=spread_cells)
