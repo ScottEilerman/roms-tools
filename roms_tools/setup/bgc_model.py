@@ -679,29 +679,28 @@ _GENERATED_TRACERS = {
 }
 
 
-def parse_generated_tracer(name: str) -> tuple[str, int, str]:
+def parse_generated_tracer(name: str) -> tuple[str, int, str] | None:
     """Split a generated tracer name into its release kind, number and units.
 
     Parameters
     ----------
     name : str
-        A name :class:`ROMSTracerSchema` generates, e.g. ``"CDR_OAE_ALK7"``.
+        Name of a tracer on the file's tracer axis, e.g. ``"CDR_OAE_ALK7"``.
 
     Returns
     -------
-    tuple of (str, int, str)
+    tuple of (str, int, str), or None
         The kind of release that owns the tracer (``"oae"``, ``"dor"`` or
         ``"passive"``), the tracer's 1-based number within its kind, and the
-        units of an amount of it (``"meq"`` or ``"mmol"``).
+        units of an amount of it (``"meq"`` or ``"mmol"``). None for a tracer
+        that :class:`ROMSTracerSchema` does not generate, such as ``"temp"`` or
+        MARBL's ``"ALK"``.
     """
     for stem, (kind, units) in _GENERATED_TRACERS.items():
         number = name.removeprefix(stem)
         if number != name and number.isdigit():
             return kind, int(number), units["integrated_units"]
-    raise ValueError(
-        f"{name!r} is not a generated tracer. Expected one of "
-        f"{list(_GENERATED_TRACERS)} followed by a number."
-    )
+    return None
 
 
 class ROMSTracerSchema(BaseModel):

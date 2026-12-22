@@ -16,7 +16,7 @@ from roms_tools import (
     VolumeRelease,
     cdr_tracer_map,
 )
-from roms_tools.setup.bgc_model import parse_generated_tracer
+from roms_tools.setup.bgc_model import BGCCdrLite, parse_generated_tracer
 
 START = datetime(2012, 1, 1)
 END = datetime(2013, 1, 1)
@@ -28,7 +28,7 @@ TABLE = """\
 name,run,kind,lat,lon,depth,hsc,vsc,start,end,rate,amount
 west-may,A,oae,10.5,-30.25,5,1000,10,2012-05-01,2012-06-01,250.0,
 east-jan,A,dor,-3,-20,0,0,0,2012-01-01,2012-02-01,,8.64e9
-north-may,A,oae,20,-31,12.5,2000,20,2012-05-01,2012-05-11,,5.0e8
+north-may,A,oae,20,-31,12.5,2000,20,2012-05-01,2012-05-10 06:00,,5.0e8
 south-aug,A,oae,-12,-25,0,500,5,2012-08-15 06:00,2012-08-15 18:00,1.5,
 late,A,dor,1,-28.125,3,1500,15,2012-11-01,2013-01-01,40,
 """
@@ -37,7 +37,7 @@ late,A,dor,1,-28.125,3,1500,15,2012-11-01,2013-01-01,40,
 EXPECTED = {
     "west-may": (datetime(2012, 5, 1), datetime(2012, 6, 1), 250.0 * 31 * DAY),
     "east-jan": (datetime(2012, 1, 1), datetime(2012, 2, 1), -8.64e9),
-    "north-may": (datetime(2012, 5, 1), datetime(2012, 5, 11), 5.0e8),
+    "north-may": (datetime(2012, 5, 1), datetime(2012, 5, 10, 6), 5.0e8),
     "south-aug": (datetime(2012, 8, 15, 6), datetime(2012, 8, 15, 18), 1.5 * DAY / 2),
     "late": (datetime(2012, 11, 1), END, -40.0 * 61 * DAY),
 }
@@ -230,6 +230,14 @@ class TestFromTable:
         cdr = from_text(tmp_path, one_row(name=name).to_csv(index=False))
         assert [release.name for release in cdr.releases] == [name]
 
+    def test_whole_numbers_from_pandas_stay_whole(self):
+        """A blank row makes pandas read the names 1 and 2 as 1.0 and 2.0."""
+        table = pd.concat([one_row(name=1, run=3), one_row(name=2, run=3)])
+        table.loc[len(table) + 1] = None
+        table = table.astype({"name": float, "run": float})
+        cdr = CDRForcing.from_table(table, START, END, where={"run": "3"})
+        assert [release.name for release in cdr.releases] == ["1", "2"]
+
     def test_yaml_round_trip(self, tmp_path):
         """The YAML gives back the same dataset, read as plain keyword arguments (no
         grid needed) and with ``from_yaml``.
@@ -319,9 +327,10 @@ class TestWhere:
     def test_a_number_matches_its_text(self, tmp_path, part):
         assert self.names(tmp_path, {"run": "A", "part": part}) == ["b"]
 
-    def test_texts_match_exactly(self):
+    @pytest.mark.parametrize("run", [1, "1"])
+    def test_other_ways_to_write_a_number_do_not_match(self, run):
         table = pd.concat([one_row(name="a", run="1"), one_row(name="b", run="01")])
-        cdr = CDRForcing.from_table(table, START, END, where={"run": "1"})
+        cdr = CDRForcing.from_table(table, START, END, where={"run": run})
         assert [release.name for release in cdr.releases] == ["a"]
 
     @pytest.mark.parametrize(
@@ -423,19 +432,39 @@ class TestRefusals:
     @pytest.mark.parametrize(
         "old, new, message",
         [
-            # a comma in a name shifts the cells after it
-            ("west-may,", "west, may,", "Release table row 2: .* no column name"),
+            # a comma too many or too few shifts the cells after it: read by
+            # position, 5,000 is 5, and an amount one comma early is a rate
+            ("250.0,\n", "5,000,\n", "row 2 has 13 cells, but the header has 12"),
+            (",,8.64e9", ",8.64e9", "row 3 has 11 cells, but the header has 12"),
+            ("lat,lon", "lat,", "row 2 has a value in a column without a name"),
             ("lat,lon", "lat,lat", r"repeats the column\(s\) \['lat'\]"),
             # an unclosed quote would swallow the rows after it
             ("west-may", '"west-may', "Cannot read the release table"),
         ],
     )
     def test_malformed_csv(self, tmp_path, old, new, message):
-        text = TABLE.replace(old, new, 1)
-        # fill the last column, so that a shift pushes a value past it
-        text = text.replace("250.0,\n", "250.0,1\n")
         with pytest.raises(ValueError, match=message):
-            from_text(tmp_path, text)
+            from_text(tmp_path, TABLE.replace(old, new, 1))
+
+    @pytest.mark.parametrize("extra", ["5,", ",5"])
+    def test_value_in_one_of_two_unnamed_columns(self, tmp_path, extra):
+        header, row, *_ = TABLE.splitlines()
+        with pytest.raises(ValueError, match="row 2 has a value in a column without"):
+            from_text(tmp_path, f"{header},,\n{row},{extra}\n")
+        assert len(from_text(tmp_path, f"{header},,\n{row},,\n").releases) == 1
+
+    def test_csv_that_is_not_utf8(self, tmp_path):
+        text = TABLE.replace("west-may", "île")
+        assert from_text(tmp_path, text).releases[0].name == "île"
+        for encoding in ("cp1252", "utf-16"):
+            path = write(tmp_path, text, encoding=encoding)
+            with pytest.raises(ValueError, match="releases.csv as .* UTF-8 text"):
+                CDRForcing.from_table(path, START, END)
+
+    def test_unnamed_pandas_index(self, tmp_path):
+        one_row().to_csv(tmp_path / "indexed.csv")
+        with pytest.raises(ValueError, match="column without a name.*index=False"):
+            CDRForcing.from_table(tmp_path / "indexed.csv", START, END)
 
 
 def step(name, start, end, rate, **kwargs):
@@ -578,11 +607,37 @@ class TestTracerMap:
         with pytest.raises(ValueError, match="Cannot map tracers to releases"):
             cdr_tracer_map(filepath, time_interpolation=False)
 
-    def test_file_without_records_cannot_be_mapped(self, tmp_path):
+    @pytest.mark.parametrize(
+        "records", [slice(0, 0), slice(0, 1), slice(None, None, -1)]
+    )
+    def test_file_without_ordered_records_cannot_be_mapped(self, tmp_path, records):
         cdr = self.forcing(step("d", START, END, 1.0, tracer_set="cdr_lite"))
-        cdr.ds.isel(time=slice(0, 1)).to_netcdf(tmp_path / "cut.nc")
-        with pytest.raises(ValueError, match="no records"):
+        cdr.ds.isel(time=records).to_netcdf(tmp_path / "cut.nc")
+        with pytest.raises(ValueError, match="two or more records in increasing order"):
             cdr_tracer_map(tmp_path / "cut.nc", time_interpolation=False)
+
+    def test_file_of_another_kind_cannot_be_mapped(self, tmp_path):
+        xr.Dataset({"h": ("x", [1.0])}).to_netcdf(tmp_path / "other.nc")
+        with pytest.raises(ValueError, match="Cannot map tracers to releases"):
+            cdr_tracer_map(tmp_path / "other.nc", time_interpolation=False)
+
+    def test_tracer_fed_by_two_releases_cannot_be_mapped(self, tmp_path):
+        """The amount would be only a part of what the tracer gets."""
+        cdr = from_text(tmp_path, TABLE)
+        cdr.ds["cdr_trcflx"][:, 2, 1] = 1.0
+        with pytest.raises(ValueError, match="CDR_OAE_ALK1 is fed by .* 'west-may'"):
+            cdr.tracer_map()
+
+    def test_tracer_of_an_unknown_release_cannot_be_mapped(self, tmp_path):
+        cdr = from_text(tmp_path, TABLE)
+        cdr.ds["tracer_release"][2] = ""
+        with pytest.raises(ValueError, match="CDR_OAE_ALK1 belongs to '', which is"):
+            cdr.tracer_map()
+
+    def test_the_rule_must_be_a_bool(self, tmp_path):
+        """Any text is true, ``"False"`` included."""
+        with pytest.raises(TypeError, match="must be True or False, got 'False'"):
+            cdr_tracer_map(tmp_path / "any.nc", time_interpolation="False")
 
     @pytest.mark.parametrize("format", ["NETCDF4", "NETCDF3_64BIT_OFFSET"])
     def test_csv_and_file_formats(self, tmp_path, format):
@@ -595,8 +650,15 @@ class TestTracerMap:
         )
         pd.testing.assert_frame_equal(saved, found, check_dtype=False)
 
-    def test_unknown_tracer_name(self):
-        assert parse_generated_tracer("CDR_OAE_DIC12") == ("oae", 12, "mmol")
-        for name in ("ALK", "CDR_OAE_ALK", "CDR_OAE_ALKx"):
-            with pytest.raises(ValueError, match="not a generated tracer"):
-                parse_generated_tracer(name)
+    def test_generated_names_are_recognized(self):
+        """Every name the schema generates is parsed, and no other tracer's."""
+        schema = BGCCdrLite.TracerSchema(
+            n_passive=1, n_oae_pairs=12, n_dor=1, include_marbl_bgc=True
+        )
+        parsed = {name: parse_generated_tracer(name) for name in schema.tracer_names}
+        generated = {name: found for name, found in parsed.items() if found}
+        assert len(generated) == 1 + 2 * 12 + 1
+        assert generated["passive_tracer1"] == ("passive", 1, "mmol")
+        assert generated["CDR_OAE_ALK12"] == ("oae", 12, "meq")
+        assert generated["CDR_OAE_DIC12"] == ("oae", 12, "mmol")
+        assert generated["CDR_DOR_DIC1"] == ("dor", 1, "mmol")

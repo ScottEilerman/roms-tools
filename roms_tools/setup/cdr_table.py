@@ -81,9 +81,10 @@ def _read_rows(
         with open(table, newline="", encoding="utf-8-sig") as file:
             try:
                 header, *body = list(csv.reader(file, strict=True)) or [[]]
-            except csv.Error as error:
+            except (csv.Error, UnicodeDecodeError) as error:
                 raise ValueError(
-                    f"Cannot read the release table {table}: {error}."
+                    f"Cannot read the release table {table} as comma-separated "
+                    f"UTF-8 text: {error}."
                 ) from error
 
     header = [str(column).strip() for column in header]
@@ -97,24 +98,34 @@ def _read_rows(
         cells = [_clean(value) for value in values]
         if all(cell is None for cell in cells):
             continue
-        header_of = header + [""] * (len(cells) - len(header))
-        stray = [c for c, name in zip(cells, header_of) if c is not None and not name]
-        if stray:
+        # A comma too many or too few moves numbers into the wrong column.
+        if len(cells) != len(header):
             raise ValueError(
-                f"Release table row {number}: {stray} is under no column name. "
-                "Text with a comma in it needs quotes in a CSV file."
+                f"Release table row {number} has {len(cells)} cells, but the header "
+                f"has {len(header)}. A cell with a comma in it needs quotes, and a "
+                "blank cell needs its comma: if a spreadsheet left out the blank "
+                "cells at the end of the row, put a column last that is never blank."
             )
-        rows[number] = dict.fromkeys(columns) | {
-            name: cell for name, cell in zip(header_of, cells) if name
-        }
+        if any(cell is not None for name, cell in zip(header, cells) if not name):
+            raise ValueError(
+                f"Release table row {number} has a value in a column without a name. "
+                "Name the column or leave it out (`index=False` in pandas' `to_csv`)."
+            )
+        rows[number] = {name: cell for name, cell in zip(header, cells) if name}
     return columns, rows
 
 
 def _clean(value: Any) -> Any:
-    """Strip text; return ``None`` for a blank cell."""
+    """Strip text; return ``None`` for a blank cell, and 1 for 1.0.
+
+    pandas turns a column of whole numbers into floats when one of them is blank,
+    which would rename a release or a run from ``1`` to ``1.0``.
+    """
     if isinstance(value, str):
         return value.strip() or None
-    return None if pd.api.types.is_scalar(value) and pd.isna(value) else value
+    if pd.api.types.is_scalar(value) and pd.isna(value):
+        return None
+    return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
 def _select(
@@ -136,25 +147,15 @@ def _select(
                 f"{blank} of the release table."
             )
         found = sorted({str(cells[column]) for cells in rows.values()})
-        rows = {n: cells for n, cells in rows.items() if _same(cells[column], value)}
+        # as text, which is all that a CSV file has
+        wanted = str(_clean(value))
+        rows = {n: cells for n, cells in rows.items() if str(cells[column]) == wanted}
         if not rows:
             raise ValueError(
                 f"No row of the release table has {column!r} equal to {value!r}. "
                 f"Values found: {found}."
             )
     return rows
-
-
-def _same(cell: Any, value: Any) -> bool:
-    """Whether a cell equals a value; a number also equals its text in a CSV file."""
-    if str(cell) == str(value).strip():
-        return True
-    if isinstance(cell, str) and isinstance(value, str):
-        return False
-    try:
-        return float(cell) == float(value)
-    except (TypeError, ValueError):
-        return False
 
 
 def _build_release(number: int, cells: dict[str, Any]) -> TracerPerturbation:
