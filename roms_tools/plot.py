@@ -1630,7 +1630,8 @@ def plot_uptake_efficiency(ds: xr.Dataset) -> None:
           efficiency (dimensionless).
         - "cdr_carbon_uptake_from_flux": cumulative flux-based CO2 uptake (tonnes CO2).
         - "cdr_carbon_uptake_from_DIC_difference": DIC-difference-based CO2 uptake
-          (tonnes CO2).
+          (tonnes CO2). If the attribute ``cdr_source_role`` is ``"transfer"``, the
+          legend calls it excess DIC, including carbon received from a child domain.
 
     Raises
     ------
@@ -1678,6 +1679,11 @@ def plot_uptake_efficiency(ds: xr.Dataset) -> None:
     ax_eff.set_ylabel("CDR efficiency")
     ax_eff.grid()
 
+    if ds.attrs.get("cdr_source_role") == "transfer":
+        dic_label = "Excess DIC, including carbon received from a child domain"
+    else:
+        dic_label = r"CO$_2$ uptake (DIC difference)"
+
     ax_mass = ax_eff.twinx()
     ax_mass.plot(
         times,
@@ -1693,7 +1699,7 @@ def plot_uptake_efficiency(ds: xr.Dataset) -> None:
         color=c1,
         lw=2,
         ls="--",
-        label=r"CO$_2$ uptake (DIC difference)",
+        label=dic_label,
     )
     ax_mass.set_ylabel(r"CO$_2$ uptake (tonnes CO$_2$)")
 
