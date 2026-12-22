@@ -12,6 +12,7 @@ from scipy.spatial import Delaunay, QhullError
 
 from roms_tools.setup.grid import Grid
 from roms_tools.setup.mask import add_velocity_masks, in_closed_areas
+from roms_tools.setup.passages import check_passages_unchanged
 from roms_tools.setup.topography import clip_depth
 from roms_tools.setup.utils import (
     Timed,
@@ -86,7 +87,10 @@ def align_grids(
     Raises
     ------
     ValueError
-        If any ocean point of the child grid lies outside the parent grid.
+        If any ocean point of the child grid lies outside the parent grid, or if the
+        adjustment changes the mask or the topography near one of the child grid's
+        ``passages``, whose record would then no longer be true. The child grid is then
+        unchanged.
     """
     # raises if the parent cannot be recorded, so do it before changing the child
     parent_info = parent_grid.grid_to_dict()
@@ -95,6 +99,8 @@ def align_grids(
 
     parent_grid_ds, child_grid_ds = _prepare_grid_datasets(parent_grid, child_grid)
     _check_child_outside_parent(parent_grid_ds, child_grid_ds, boundaries)
+
+    unaligned_ds = child_grid.ds
 
     # Call Grid update_mask, then modify the child mask:
     child_grid.ds = _apply_child_modification(
@@ -122,6 +128,18 @@ def align_grids(
         modifier_name="topography",
         verbose=verbose,
     )
+
+    try:
+        check_passages_unchanged(
+            unaligned_ds,
+            child_grid.ds,
+            "Matching the child grid to its parent",
+            "Let the open edges of the child grid lie farther from them, or make it "
+            "without them.",
+        )
+    except ValueError:
+        child_grid.ds = unaligned_ds
+        raise
 
     child_grid.parent_info = parent_info
 

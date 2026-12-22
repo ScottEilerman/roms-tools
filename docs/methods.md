@@ -52,6 +52,7 @@ The topography field parameters are as follows:
 |----------------------|-------------------------------------------------------|------|---------------------|
 | `topography_source`   | Data source for the topography                        | -    | -                   |
 | $h_{min}$               | Minimum ocean depth                                   | m    | $h_{min} > 0$
+| `passages`   | Named passages that keep a least depth | Degrees, m | least depth $\geq h_{min}$ |
 
 
 The topography is generated via the following steps:
@@ -69,6 +70,8 @@ $$
 where $\Delta_x h$ and $\Delta_y h$ are the changes in depth along the x- and y-directions, respectively. This step modifies the topography predominantly along the continental shelf.
 
 5. **Depth Clipping (Again)**: Depth values are once again clipped to $h_{min}$ in regions where the ocean depth falls below this threshold. The rationale behind this step is to ensure that tidal excursion does not exceed the water depth at runtime. Since ROMS currently does not support wetting or drying, the model will crash if the water depth becomes negative.
+
+6. **Deepening Named Passages** (optional): The smoothing makes a strait that is only a few cells wide much shallower than it is. For each of the `passages`, a chain of water cells along the given points becomes at least as deep as the given least depth. Then the cells around it, on land too, are deepened until the slope parameter is at most 0.2 again: a cell beside one of depth $d$ becomes at least $d\,(1 - 0.2)/(1 + 0.2)$ deep. No cell becomes shallower, and the land mask does not change.
 
 Here are the main steps illustrated for an example domain that covers the Nordic seas and has a horizontal resolution of 10 km:
 

@@ -419,6 +419,31 @@ def grid_with_closed_areas() -> Grid:
 
 
 @pytest.fixture(scope="session")
+def grid_with_passages() -> Grid:
+    return Grid(
+        nx=40,
+        ny=20,
+        size_x=1000,
+        size_y=500,
+        center_lon=-6.5,
+        center_lat=36,
+        N=3,
+        passages=[
+            {
+                "name": "Strait of Gibraltar",
+                "points": [[-7.2, 35.9], [-5.6, 35.95], [-3.3, 35.95]],
+                "least_depth": 100,
+            },
+            {
+                "name": "Cádiz/Málaga",
+                "points": [[353.6, 36.1], [354.5, 35.9], [355.4, 36.3]],
+                "least_depth": 45,
+            },
+        ],
+    )
+
+
+@pytest.fixture(scope="session")
 def big_grid() -> Grid:
     return Grid(
         nx=5, ny=7, center_lon=-23, center_lat=61, rot=20, size_x=1800, size_y=2400

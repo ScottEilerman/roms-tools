@@ -22,6 +22,7 @@ from roms_tools.constants import (
 )
 from roms_tools.plot import plot, plot_topography_comparison
 from roms_tools.setup.mask import add_mask, add_velocity_masks, get_closed_areas
+from roms_tools.setup.passages import check_passages_unchanged, get_passages
 from roms_tools.setup.topography import add_topography, custom_topography_near_grid
 from roms_tools.setup.utils import (
     Timed,
@@ -142,6 +143,41 @@ class Grid:
         together with `filename`: use `update_mask` on the loaded grid.
     hmin : float, optional
        The minimum ocean depth (in meters). The default is 5.0.
+    passages : list of dict, optional
+        Named passages, such as straits, that keep a least depth. The smoothing of the
+        topography makes a narrow strait much shallower than it is. Each passage is a
+        mapping with exactly these keys:
+
+        - "name" (str): A name for the passage, different from the others.
+        - "points" (list of [longitude, latitude] pairs): At least two points, in
+          degrees, that lead through the passage from the deep water on one side to that
+          on the other. Longitudes within [-180, 180] and within [0, 360] both work for
+          any grid.
+        - "least_depth" (float): The least depth along the passage, in meters. At least
+          `hmin`.
+
+        For example, ``[{"name": "Strait of Gibraltar", "points": [[-6.7, 35.9], [-5.6,
+        35.95], [-4.7, 35.95]], "least_depth": 280}]``.
+
+        After the smoothing, a chain of water cells one cell wide becomes at least that
+        deep. It runs through the water cells nearest to the points and stays as close as
+        it can to the lines between them. The cells around it are deepened just enough to
+        keep the slope limit of the smoothing. No cell becomes shallower, and the land
+        mask does not change.
+
+        It raises an error if a point lies more than 2 grid spacings from the water, if
+        no path over water within 5 grid spacings of the line joins two points, or if the
+        grid is less deep than `least_depth` at the first or the last point. Give more
+        points if the passage bends.
+
+        The chain and what it changed, such as the depth of the sill before and after,
+        are recorded in the global attribute "passages" of the grid dataset, as JSON
+        text. The variable "h_added" holds the depth added in every cell, so the old
+        depth is ``h - h_added``. See
+        :func:`roms_tools.setup.topography.add_topography` for the whole record.
+
+        The default is None, which deepens nothing, as does an empty list. Not accepted
+        together with `filename`: use `update_topography` on the loaded grid.
     N : int, optional
         The number of vertical levels. The default for a new grid is 100.
     theta_s : float, optional
@@ -210,6 +246,8 @@ class Grid:
     """Named areas whose water becomes land."""
     hmin: float = 5.0
     """The minimum ocean depth (in meters)."""
+    passages: list[dict[str, Any]] | None = None
+    """Named passages that keep a least depth."""
     verbose: bool = False
     """Whether to print grid generation steps with timing."""
     filename: str | Path | None = None
@@ -246,6 +284,12 @@ class Grid:
                     "`closed_areas` cannot be combined with `filename`: the mask is read "
                     "from the file. Load the grid without it, then call "
                     "`update_mask(closed_areas=...)`."
+                )
+            if self.passages:
+                raise ValueError(
+                    "`passages` cannot be combined with `filename`: the depth is read "
+                    "from the file. Load the grid without them, then call "
+                    "`update_topography(passages=...)`."
                 )
 
             loaded = type(self)._from_file(
@@ -299,6 +343,7 @@ class Grid:
                 topography_source=self.topography_source,
                 hmin=self.hmin,
                 verbose=self.verbose,
+                passages=self.passages,
             )
 
             # Vertical coordinate system
@@ -373,8 +418,15 @@ class Grid:
         None
             Updates the `self.ds` attribute in place with the new mask.
 
+        Raises
+        ------
+        ValueError
+            If the mask changes near one of the grid's `passages`, whose record would
+            then no longer be true. The grid is then unchanged.
         """
         had_closed_areas = bool(self.closed_areas)
+        # While the grid is made, it has none yet
+        has_passages = get_passages(self.ds) is not None
         # Determine if we should close narrow channels
         should_close = (
             close_narrow_channels
@@ -383,7 +435,8 @@ class Grid:
         )
         with Timed("=== Making the mask ===", verbose=verbose):
             ds = add_mask(
-                self.ds,
+                # a copy, because the new mask may be refused below
+                self.ds.copy() if has_passages else self.ds,
                 shapefile=mask_shapefile,
                 close_narrow_channels=should_close,
                 closed_areas=(
@@ -391,6 +444,14 @@ class Grid:
                 ),
                 verbose=verbose,
             )
+            if has_passages:
+                check_passages_unchanged(
+                    self.ds,
+                    ds,
+                    "`update_mask`",
+                    "Remove them with `update_topography(passages=[])`, update the mask, "
+                    "and give them to `update_topography` again.",
+                )
             self.ds = ds
             self.mask_shapefile = mask_shapefile
             self.close_narrow_channels = should_close
@@ -408,6 +469,7 @@ class Grid:
         topography_source: dict | None = None,
         hmin: float | None = None,
         verbose: bool = False,
+        passages: list[dict[str, Any]] | None = None,
     ) -> None:
         """
         Update the grid dataset with processed topography.
@@ -417,7 +479,8 @@ class Grid:
         1. Regrids the topography from the specified source.
         2. Applies domain-wide and local smoothing.
         3. Enforces the minimum depth constraint ``hmin``.
-        4. Updates the internal dataset (``self.ds``) with the processed bathymetry.
+        4. Deepens the named passages if any.
+        5. Updates the internal dataset (``self.ds``) with the processed bathymetry.
 
         Parameters
         ----------
@@ -438,6 +501,11 @@ class Grid:
         verbose : bool, optional
             If True, print detailed information about the processing steps and timing.
             Defaults to False.
+
+        passages : list of dict, optional
+            Named passages that keep a least depth, as described in :class:`Grid`. They
+            replace the passages in `self.passages`. If `None`, those are deepened again;
+            an empty list deepens nothing. Default is `None`.
 
         Returns
         -------
@@ -488,12 +556,14 @@ class Grid:
                 topography_source=topography_source,
                 hmin=hmin,
                 verbose=verbose,
+                passages=passages if passages is not None else self.passages,
             )
 
             # Update the grid's dataset and related attributes
             self.ds = ds
             self.topography_source = topography_source
             self.hmin = hmin
+            self.passages = get_passages(ds)
 
     def update_vertical_coordinate(
         self,
@@ -1153,6 +1223,7 @@ class Grid:
         grid.close_narrow_channels = close_narrow_channels
 
         grid.closed_areas = get_closed_areas(ds)
+        grid.passages = get_passages(ds)
 
         return grid
 
@@ -1162,8 +1233,8 @@ class Grid:
         Raises
         ------
         ValueError
-            If only the grid's file name can be recorded, and `closed_areas` were
-            changed after loading the file.
+            If only the grid's file name can be recorded, and `closed_areas` or
+            `passages` were changed after loading the file.
         """
         data = asdict(self)
         data = pop_grid_data(data)
@@ -1175,14 +1246,18 @@ class Grid:
         ):
             if os.path.exists(data["filename"]):
                 with xr.open_dataset(data["filename"]) as ds:
-                    areas_in_file = get_closed_areas(ds)
-                if areas_in_file != self.closed_areas:
-                    raise ValueError(
-                        "This grid can be recorded only by the name of its file, "
-                        f"{data['filename']}, whose mask was made with other "
-                        "`closed_areas`. Save the grid with `save`, load the new file "
-                        "with `Grid(filename=...)`, and use that grid."
-                    )
+                    in_file = {
+                        "closed_areas": get_closed_areas(ds),
+                        "passages": get_passages(ds),
+                    }
+                for option, value in in_file.items():
+                    if value != getattr(self, option):
+                        raise ValueError(
+                            "This grid can be recorded only by the name of its file, "
+                            f"{data['filename']}, which was made with other "
+                            f"`{option}`. Save the grid with `save`, load the new file "
+                            "with `Grid(filename=...)`, and use that grid."
+                        )
             data = {"filename": os.path.abspath(data["filename"])}
         elif "filename" in data:
             del data["filename"]

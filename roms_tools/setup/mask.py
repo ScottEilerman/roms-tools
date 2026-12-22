@@ -14,7 +14,7 @@ import regionmask
 import xarray as xr
 from scipy.ndimage import distance_transform_edt, label, maximum_position
 
-from roms_tools.setup.utils import handle_boundaries
+from roms_tools.setup.utils import check_named_mappings, handle_boundaries
 from roms_tools.utils import interpolate_from_rho_to_u, interpolate_from_rho_to_v
 
 _CLOSED_AREA_KEYS = ("name", "lon", "lat")
@@ -243,41 +243,10 @@ def _check_closed_areas(
     ValueError
         If the option is malformed. The message names the area.
     """
-    if closed_areas is None:
-        return []
-    if not isinstance(closed_areas, list | tuple):
-        raise ValueError(
-            "`closed_areas` must be a list of areas, each a mapping with the keys "
-            f"{', '.join(_CLOSED_AREA_KEYS)}; got {closed_areas!r}."
-        )
-
     areas: list[dict[str, Any]] = []
-    for i, area in enumerate(closed_areas):
-        where = f"closed_areas[{i}]"
-        if not isinstance(area, Mapping):
-            raise ValueError(
-                f"{where} must be a mapping with the keys "
-                f"{', '.join(_CLOSED_AREA_KEYS)}; got {area!r}."
-            )
-        name = area.get("name")
-        if name is not None:
-            where += f" ({name!r})"
-
-        missing = [key for key in _CLOSED_AREA_KEYS if key not in area]
-        if missing:
-            raise ValueError(f"{where} lacks {', '.join(missing)}.")
-        extra = [str(key) for key in area if key not in _CLOSED_AREA_KEYS]
-        if extra:
-            raise ValueError(
-                f"{where} has unknown keys: {', '.join(extra)}. The keys are "
-                f"{', '.join(_CLOSED_AREA_KEYS)}."
-            )
-
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError(f"{where}: `name` must be non-empty text.")
-        if name in (other["name"] for other in areas):
-            raise ValueError(f"{where}: another area has the same name.")
-
+    for where, area in check_named_mappings(
+        closed_areas, "closed_areas", "area", _CLOSED_AREA_KEYS
+    ):
         south, north = _check_range(area["lat"], -90.0, 90.0, f"{where}: `lat`")
         if south >= north:
             raise ValueError(
@@ -300,7 +269,7 @@ def _check_closed_areas(
                 "[170, -170] or [350, 10]. Split a wider one in two."
             )
 
-        areas.append({"name": name, "lon": [west, east], "lat": [south, north]})
+        areas.append({"name": area["name"], "lon": [west, east], "lat": [south, north]})
 
     return areas
 

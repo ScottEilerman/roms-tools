@@ -34,6 +34,7 @@ from roms_tools.setup.topography import (
     _compute_rfactor,
     _make_raw_topography_from_points,
 )
+from roms_tools.tiling.partition import partition
 from roms_tools.vertical_coordinate import compute_depth_coordinates, sigma_stretch
 
 try:
@@ -368,6 +369,7 @@ def test_from_file_reversed_angle_warning_for_grid_from_another_tool(tmp_path, c
         "grid_with_emod_data",
         "grid_with_closed_channels",
         "grid_with_closed_areas",
+        "grid_with_passages",
     ],
 )
 def test_successful_initialization_with_topography(grid_fixture, request):
@@ -512,6 +514,7 @@ def test_grid_straddle_crosses_meridian():
         "grid_with_emod_data",
         "grid_with_closed_channels",
         "grid_with_closed_areas",
+        "grid_with_passages",
     ],
 )
 def test_roundtrip_netcdf(grid_fixture, tmp_path, request):
@@ -568,6 +571,7 @@ def test_grid_save_netcdf3_64bit_data(counter_clockwise_rotated_grid, tmp_path):
         "grid_with_emod_data",
         "grid_with_closed_channels",
         "grid_with_closed_areas",
+        "grid_with_passages",
     ],
 )
 def test_roundtrip_yaml(grid_fixture, tmp_path, request):
@@ -606,6 +610,7 @@ def test_roundtrip_yaml(grid_fixture, tmp_path, request):
         "grid_with_emod_data",
         "grid_with_closed_channels",
         "grid_with_closed_areas",
+        "grid_with_passages",
     ],
 )
 def test_roundtrip_from_file_yaml(grid_fixture, tmp_path, request):
@@ -639,6 +644,7 @@ def test_roundtrip_from_file_yaml(grid_fixture, tmp_path, request):
         "grid_with_emod_data",
         "grid_with_closed_channels",
         "grid_with_closed_areas",
+        "grid_with_passages",
     ],
 )
 def test_files_have_same_hash(grid_fixture, tmp_path, request):
@@ -1255,6 +1261,191 @@ def test_closed_areas_of_an_external_grid_file_in_yaml(tmp_path):
     saved.update_mask(closed_areas=[])
     with pytest.raises(ValueError, match="Save the grid with `save`"):
         saved.to_yaml(tmp_path / "opened.yaml")
+
+
+GIBRALTAR_PASSAGE = {
+    "name": "Strait of Gibraltar",
+    "points": [[-7.2, 35.9], [-5.6, 35.95], [-3.3, 35.95]],
+    "least_depth": 100.0,
+}
+
+
+def test_passages_deepen_a_strait_after_the_smoothing():
+    without = Grid(**CLOSED_AREAS_GRID)
+    grid = Grid(**CLOSED_AREAS_GRID, passages=[GIBRALTAR_PASSAGE])
+
+    (entry,) = json.loads(grid.ds.attrs["passages"])
+    assert entry["sill_before_m"] < 50
+    assert entry["sill_after_m"] == 100
+    assert entry["cells_across"] == 1
+    assert (
+        entry["water_cells_deepened"]
+        == ((grid.ds.h_added > 0) & (grid.ds.mask_rho == 1)).sum()
+    )
+
+    # the old depth of every cell
+    npt.assert_allclose(grid.ds.h - grid.ds.h_added, without.ds.h, rtol=1e-14)
+    assert (grid.ds.h >= without.ds.h).all()
+    r_eta, r_xi = _compute_rfactor(grid.ds.h)
+    assert max(r_eta.max(), r_xi.max()) <= 0.2
+    assert grid.ds.h.attrs == without.ds.h.attrs
+
+    # nothing else differs from a grid without the option, which has no trace of it
+    assert "passages" not in without.ds.attrs
+    attrs = {k: v for k, v in grid.ds.attrs.items() if k != "passages"}
+    assert attrs == without.ds.attrs
+    xr.testing.assert_identical(
+        grid.ds.drop_vars(["h", "h_added"]).drop_attrs(deep=False),
+        without.ds.drop_vars("h").drop_attrs(deep=False),
+    )
+
+
+@pytest.mark.parametrize("format", ["NETCDF4", "NETCDF3_64BIT_DATA"])
+def test_passages_record_survives_netcdf(grid_with_passages, tmp_path, format):
+    path = tmp_path / "grid.nc"
+    grid_with_passages.save(path, format=format)
+
+    loaded = Grid(filename=path)
+
+    assert loaded.passages == grid_with_passages.passages
+    assert loaded.passages[1]["name"] == "Cádiz/Málaga"
+    assert loaded.ds.attrs["passages"] == grid_with_passages.ds.attrs["passages"]
+    xr.testing.assert_identical(loaded.ds.h_added, grid_with_passages.ds.h_added)
+
+
+def test_passages_record_survives_partitioning(grid_with_passages):
+    ds = grid_with_passages.ds
+    _, tiles = partition(ds, np_eta=2, np_xi=4)
+
+    assert all(tile.attrs["passages"] == ds.attrs["passages"] for tile in tiles)
+    rows = [xr.concat([t.h_added for t in tiles[i : i + 4]], "xi_rho") for i in (0, 4)]
+    npt.assert_array_equal(xr.concat(rows, "eta_rho"), ds.h_added)
+
+
+def test_passages_in_yaml(tmp_path):
+    """The YAML holds the option, and only if there are passages."""
+    path = tmp_path / "grid.yaml"
+
+    Grid(**CLOSED_AREAS_GRID, passages=[GIBRALTAR_PASSAGE]).to_yaml(path)
+    *_, data = yaml.safe_load_all(path.read_text())
+    assert data["Grid"]["passages"] == [GIBRALTAR_PASSAGE]
+
+    for passages in (None, []):
+        Grid(**CLOSED_AREAS_GRID, passages=passages).to_yaml(path)
+        assert "passages" not in path.read_text()
+
+
+def test_update_topography_keeps_replaces_and_removes_passages():
+    without = Grid(**CLOSED_AREAS_GRID)
+    grid = Grid(**CLOSED_AREAS_GRID, passages=[GIBRALTAR_PASSAGE])
+    deepened = grid.ds.copy(deep=True)
+    other = {**GIBRALTAR_PASSAGE, "least_depth": 80.0}
+
+    # without the argument, the passages stay
+    grid.update_topography()
+    assert grid.passages == [GIBRALTAR_PASSAGE]
+    xr.testing.assert_identical(grid.ds, deepened)
+
+    # an error changes nothing, wherever it is found
+    for passages, message in (
+        ([{**other, "points": [[-7.2, 35.9], [-5, 38]]}], "nearest water cell"),
+        ([{**other, "least_depth": 900}], "'Strait of Gibraltar': the grid is only"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            grid.update_topography(hmin=6, passages=passages)
+        assert grid.passages == [GIBRALTAR_PASSAGE]
+        assert grid.hmin == 5
+        xr.testing.assert_identical(grid.ds, deepened)
+
+    # a list replaces them
+    grid.update_topography(passages=[other])
+    assert grid.passages == [other]
+    xr.testing.assert_identical(grid.ds, Grid(**CLOSED_AREAS_GRID, passages=[other]).ds)
+
+    # an empty list removes them and all traces of them
+    grid.update_topography(passages=[])
+    assert grid.passages is None
+    xr.testing.assert_identical(grid.ds, without.ds)
+
+
+def test_update_mask_with_passages():
+    """The mask may change, but not where the record describes a passage."""
+    grid = Grid(**CLOSED_AREAS_GRID, passages=[GIBRALTAR_PASSAGE])
+    before = grid.ds.copy(deep=True)
+
+    grid.update_mask()
+    xr.testing.assert_identical(grid.ds, before)
+
+    for options in (
+        {"closed_areas": [GIBRALTAR]},
+        {"close_narrow_channels": True},
+    ):
+        with pytest.raises(
+            ValueError, match="`update_mask` changes .*'Strait of Gibraltar'"
+        ):
+            grid.update_mask(**options)
+        assert grid.closed_areas is None
+        assert grid.close_narrow_channels is False
+        xr.testing.assert_identical(grid.ds, before)
+
+    # as the message says
+    grid.update_topography(passages=[])
+    grid.update_mask(closed_areas=[GIBRALTAR])
+    west = {**GIBRALTAR_PASSAGE, "points": [[-9, 35.9], [-7.2, 35.9]]}
+    grid.update_topography(passages=[west])
+    expected = Grid(**CLOSED_AREAS_GRID, closed_areas=[GIBRALTAR], passages=[west])
+    xr.testing.assert_identical(grid.ds, expected.ds)
+
+
+def test_update_mask_far_from_the_passages():
+    kwargs = {**CLOSED_AREAS_GRID, "nx": 80, "size_x": 2000}
+    grid = Grid(**kwargs, passages=[GIBRALTAR_PASSAGE])
+    before = grid.ds.copy(deep=True)
+    far = {"name": "Corner", "lon": [-17, -15], "lat": [33, 34.5]}
+
+    grid.update_mask(closed_areas=[far])
+
+    assert grid.closed_areas == [far]
+    assert grid.ds.mask_rho.sum() < before.mask_rho.sum()
+    assert grid.ds.attrs["passages"] == before.attrs["passages"]
+    expected = Grid(**kwargs, passages=[GIBRALTAR_PASSAGE], closed_areas=[far])
+    xr.testing.assert_identical(grid.ds, expected.ds)
+
+
+def test_passages_with_filename_raises(grid_with_passages, tmp_path):
+    """The depth of a grid file is not made again, so they would be ignored."""
+    path = tmp_path / "grid.nc"
+    grid_with_passages.save(path)
+
+    with pytest.raises(ValueError, match="`passages` cannot be combined with"):
+        Grid(filename=path, passages=[GIBRALTAR_PASSAGE])
+
+    # an empty list asks for nothing
+    loaded = Grid(filename=path, passages=[])
+    assert loaded.passages == grid_with_passages.passages
+
+
+def test_passages_of_an_external_grid_file_in_yaml(tmp_path):
+    """The YAML of a grid from another tool holds only its file name, so it cannot hold
+    passages that were deepened after loading the file.
+    """
+    external = tmp_path / "external.nc"
+    ds = Grid(**CLOSED_AREAS_GRID).ds.copy()
+    del ds.attrs["size_x"]
+    ds.to_netcdf(external)
+    grid = Grid(filename=external)
+
+    grid.update_topography(passages=[GIBRALTAR_PASSAGE])
+    with pytest.raises(ValueError, match="other `passages`. Save the grid with"):
+        grid.to_yaml(tmp_path / "deepened.yaml")
+
+    # as the message says
+    grid.save(tmp_path / "deepened.nc")
+    saved = Grid(filename=tmp_path / "deepened.nc")
+    saved.to_yaml(tmp_path / "deepened.yaml")
+    from_yaml = Grid.from_yaml(tmp_path / "deepened.yaml")
+    assert from_yaml.passages == [GIBRALTAR_PASSAGE]
+    xr.testing.assert_equal(from_yaml.ds.h, grid.ds.h)
 
 
 def test_add_mask_shapefile_without_land_in_domain(tmp_path):

@@ -22,6 +22,13 @@ from roms_tools.datasets.lat_lon_datasets import (
     SRTM15Dataset,
 )
 from roms_tools.regrid import LateralRegridToROMS
+from roms_tools.setup.passages import (
+    ADDED_DEPTH_VAR,
+    PASSAGES_ATTR,
+    check_passages,
+    deepen_passages,
+    trace_passages,
+)
 from roms_tools.setup.utils import (
     build_kdtree_from_latlon,
     handle_boundaries,
@@ -59,6 +66,7 @@ def add_topography(
     smooth_factor=5.0,
     rmax=0.2,
     verbose=False,
+    passages=None,
 ) -> xr.Dataset:
     """Adds topography to the dataset based on the provided topography source.
 
@@ -85,12 +93,60 @@ def add_topography(
         smoother topography, while larger values preserve more detail. The default is 0.2.
     verbose: bool, optional
         Indicates whether to print topography generation steps with timing. Defaults to False.
+    passages : list of dict, optional
+        Named passages that keep a least depth, as described in :class:`Grid`. The
+        default is None, which deepens nothing.
 
     Returns
     -------
     xr.Dataset
-        Updated dataset with added topography and metadata.
+        Updated dataset with added topography and metadata. With ``passages``, the
+        variable "h_added" holds the depth they added in every cell, so the depth before
+        them is ``h - h_added``. The global attribute "passages" holds, as JSON text, for
+        each one in the order given:
+
+        - ``name``, ``points`` and ``least_depth``, as given.
+        - ``first_cell`` and ``steps``: the chain of cells that got the least depth.
+          The first cell is an [eta_rho, xi_rho] pair of indices from 0. Each letter is a
+          step to the next cell: U and D to the next and the previous eta_rho, R and L to
+          the next and the previous xi_rho.
+        - ``sill_before_m`` and ``sill_after_m``: the greatest depth such that water at
+          least that deep joins the two end cells of the chain.
+        - ``cells_across``: the fewest water cells that separate the two ends of the
+          passage. An end is the water within 3 steps of the end cell of the chain.
+        - ``cell_size_at_narrowest_km`` and ``width_at_narrowest_km``: the mean width of
+          these cells, each the root of its area, and this width times their number. Of
+          several places with as few cells, the one nearest to the first point.
+        - ``cross_section_before_km2`` and ``cross_section_after_km2``: the smallest
+          cross-section that separates the two ends, if each cell counts with its depth
+          times its width.
+        - ``water_cells_deepened``: the number of water cells that this passage deepens.
+        - ``largest_deepening_m``: the most that it adds to the depth of one of them.
+        - ``deepened_lon`` and ``deepened_lat``: the smallest and the largest longitude
+          and latitude of these cells, or null if there are none. The longitudes are
+          those next to the first point, without a jump, so that they can lie beyond 180
+          or 360 degrees.
+
+        "Before" is without any of the passages, and "after" is with all of them. What a
+        passage deepens is what it would deepen alone, so a cell can count for two.
+
+        The numbers from the sill to the cross-sections are those of the water within 15
+        cells of the chain, along eta_rho and along xi_rho; water farther to the side
+        does not count. Such a number is the text "could not evaluate" if the chain is
+        too short to have two separate ends, or if the passage is so wide that it would
+        depend on the size of the ends or on how far to the side the water counts.
+
+    Raises
+    ------
+    ValueError
+        If ``passages`` is malformed, if a point lies too far from the water, if no path
+        over water near the line joins two points, or if the grid is less deep at an end
+        of a passage than its least depth. ``ds`` is then unchanged.
     """
+    # Before the slow steps, so that a wrong passage is reported early
+    passages = check_passages(passages, hmin)
+    chains = trace_passages(ds, passages)
+
     if verbose:
         start_time = time.time()
     data = _get_topography_data(topography_source)
@@ -129,15 +185,39 @@ def add_topography(
     if verbose:
         start_time = time.time()
 
-    ds["h"] = _smooth_topography_locally(hraw, hmin, rmax)
-    ds["h"].attrs = {
-        "long_name": "Bathymetry at rho-points",
-        "units": "meter",
-    }
+    h = _smooth_topography_locally(hraw, hmin, rmax)
     if verbose:
         logging.info(
             f"Local topography smoothing: {time.time() - start_time:.3f} seconds"
         )
+
+    # deepen the named passages, which the smoothing made too shallow
+    if passages:
+        if verbose:
+            start_time = time.time()
+        h, added_depth, record = deepen_passages(h, ds, passages, chains, rmax)
+        if verbose:
+            logging.info(
+                f"Deepening the named passages: {time.time() - start_time:.3f} seconds"
+            )
+
+    ds["h"] = h
+    ds["h"].attrs = {
+        "long_name": "Bathymetry at rho-points",
+        "units": "meter",
+    }
+
+    # Record what the passages did
+    ds.attrs.pop(PASSAGES_ATTR, None)
+    if ADDED_DEPTH_VAR in ds:
+        del ds[ADDED_DEPTH_VAR]
+    if passages:
+        ds.attrs[PASSAGES_ATTR] = record
+        ds[ADDED_DEPTH_VAR] = added_depth
+        ds[ADDED_DEPTH_VAR].attrs = {
+            "long_name": "Depth added at rho-points by the named passages",
+            "units": "meter",
+        }
 
     ds = _add_topography_metadata(ds, topography_source, smooth_factor, hmin, rmax)
 
