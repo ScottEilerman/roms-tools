@@ -78,6 +78,7 @@ CDR Forcing
    roms_tools.VolumeRelease
    roms_tools.TracerPerturbation
    roms_tools.CDRForcing
+   roms_tools.cdr_tracer_map
 
 Analyzing ROMS output
 ----------------------

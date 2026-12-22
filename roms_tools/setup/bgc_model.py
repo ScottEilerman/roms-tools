@@ -669,6 +669,39 @@ def bgc_model_from_name(name: str | None) -> type[BGCModel] | None:
 _ALK_UNITS = {"units": "meq/m^3", "flux_units": "meq/s", "integrated_units": "meq"}
 _MMOL_UNITS = {"units": "mmol/m^3", "flux_units": "mmol/s", "integrated_units": "mmol"}
 
+#: Stem of each generated tracer name -> the kind of release that owns the
+#: tracer, and its units. The tracer's 1-based number follows the stem.
+_GENERATED_TRACERS = {
+    "passive_tracer": ("passive", _MMOL_UNITS),
+    "CDR_OAE_ALK": ("oae", _ALK_UNITS),
+    "CDR_OAE_DIC": ("oae", _MMOL_UNITS),
+    "CDR_DOR_DIC": ("dor", _MMOL_UNITS),
+}
+
+
+def parse_generated_tracer(name: str) -> tuple[str, int, str] | None:
+    """Split a generated tracer name into its release kind, number and units.
+
+    Parameters
+    ----------
+    name : str
+        Name of a tracer on the file's tracer axis, e.g. ``"CDR_OAE_ALK7"``.
+
+    Returns
+    -------
+    tuple of (str, int, str), or None
+        The kind of release that owns the tracer (``"oae"``, ``"dor"`` or
+        ``"passive"``), the tracer's 1-based number within its kind, and the
+        units of an amount of it (``"meq"`` or ``"mmol"``). None for a tracer
+        that :class:`ROMSTracerSchema` does not generate, such as ``"temp"`` or
+        MARBL's ``"ALK"``.
+    """
+    for stem, (kind, units) in _GENERATED_TRACERS.items():
+        number = name.removeprefix(stem)
+        if number != name and number.isdigit():
+            return kind, int(number), units["integrated_units"]
+    return None
+
 
 class ROMSTracerSchema(BaseModel):
     """Layout of the CDR-LiTE tracer suite in the ROMS forcing file.

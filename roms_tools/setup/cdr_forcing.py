@@ -1,10 +1,11 @@
 import itertools
 import logging
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
@@ -34,6 +35,7 @@ from roms_tools.setup.bgc_model import (
     BGCMarbl,
     BGCPassive,
     ROMSTracerSchema,
+    parse_generated_tracer,
 )
 from roms_tools.setup.cdr_release import (
     Release,
@@ -41,6 +43,7 @@ from roms_tools.setup.cdr_release import (
     TracerPerturbation,
     VolumeRelease,
 )
+from roms_tools.setup.cdr_table import read_release_table
 from roms_tools.setup.utils import (
     add_tracer_metadata_to_ds,
     convert_to_relative_days,
@@ -259,6 +262,51 @@ def _release_assignments(
     return mapping
 
 
+def _read_records(
+    at: np.ndarray,
+    times: np.ndarray,
+    values: np.ndarray | list[float],
+    *,
+    time_interpolation: bool,
+    model_reference_date: datetime,
+) -> np.ndarray:
+    """Read a time series of records at the times ``at``.
+
+    With ``time_interpolation`` the value is linear between two records. Without
+    it, each record is held until the next one: the value is that of the last
+    record at or before each time.
+
+    Parameters
+    ----------
+    at : np.ndarray
+        Times to read the series at, ``datetime64[ns]``.
+    times : np.ndarray
+        Times of the records, ``datetime64[ns]``, strictly increasing.
+    values : np.ndarray or list of float
+        Values of the records.
+    time_interpolation : bool
+        Whether the series is interpolated or held.
+    model_reference_date : datetime
+        Reference date of the relative days the interpolation works in.
+
+    Returns
+    -------
+    np.ndarray
+        The values at the times ``at``.
+    """
+    if time_interpolation:
+        return np.interp(
+            convert_to_relative_days(at, model_reference_date),
+            convert_to_relative_days(times, model_reference_date),
+            values,
+        )
+    # Compared as datetimes, so that a record starts exactly at its own time.
+    last = np.searchsorted(times, at, side="right") - 1
+    if np.any(last < 0):
+        raise ValueError(f"No record at or before {at.min()}: the first is {times[0]}.")
+    return np.asarray(values)[last]
+
+
 class CDRForcingDatasetBuilder:
     """Constructs the xarray `Dataset` to be saved as NetCDF."""
 
@@ -304,12 +352,19 @@ class CDRForcingDatasetBuilder:
         # the next DOR tracer.
         assignments = _release_assignments(self.releases, self.tracer_schema)
         for ncdr, release in enumerate(self.releases):
-            times = np.array(release.times, dtype="datetime64[ns]")
-            rel_times = convert_to_relative_days(times, self.model_reference_date)
+            # The file has one time axis, the union of all releases' times: read
+            # each release's own records at those times.
+            on_file_times = partial(
+                _read_records,
+                unique_times,
+                np.array(release.times, dtype="datetime64[ns]"),
+                time_interpolation=release.time_interpolation,
+                model_reference_date=self.model_reference_date,
+            )
 
             if self.release_type == ReleaseType.volume:
-                ds["cdr_volume"].loc[{"ncdr": ncdr}] = np.interp(
-                    unique_rel_times, rel_times, release.volume_fluxes.values
+                ds["cdr_volume"].loc[{"ncdr": ncdr}] = on_file_times(
+                    release.volume_fluxes.values
                 )
                 tracer_key = "cdr_tracer"
                 tracer_data = release.tracer_concentrations
@@ -342,10 +397,8 @@ class CDRForcingDatasetBuilder:
                     # full-field MARBL rows of a volume release, which are
                     # filled below.
                     continue
-                ds[tracer_key].loc[{"ntracers": ntracer, "ncdr": ncdr}] = np.interp(
-                    unique_rel_times,
-                    rel_times,
-                    tracer_data[tracer_name].values,
+                ds[tracer_key].loc[{"ntracers": ntracer, "ncdr": ncdr}] = on_file_times(
+                    tracer_data[tracer_name].values
                 )
 
             # A volume release adds water: a zero *concentration* on a
@@ -562,6 +615,99 @@ class CDRForcing(BaseModel):
         self._ds = builder.build()
         return self
 
+    @classmethod
+    def from_table(
+        cls,
+        table: str | Path | pd.DataFrame,
+        start_time: datetime,
+        end_time: datetime,
+        *,
+        where: Mapping[str, Any] | None = None,
+        grid: Grid | None = None,
+        model_reference_date: datetime = datetime(2000, 1, 1),
+        include_marbl_bgc: bool = False,
+    ) -> "CDRForcing":
+        """Create the CDR forcing of a CDR-LiTE run from a table of releases.
+
+        Each row is one release with a tracer of its own (``tracer_set="cdr_lite"``):
+        a constant flux from ``start`` to ``end`` and none outside, as a step
+        (``time_interpolation=False``). The run must read it that way (ROMS
+        namelist ``cdr_time_interpolation = .false.``).
+
+        **The order of the rows is the order of the releases, so it decides the
+        tracer numbers:** the first ``oae`` row feeds ``CDR_OAE_ALK1``, the second
+        ``CDR_OAE_ALK2``, and so on; ``dor`` rows are counted separately. Sorting
+        the table renumbers the tracers. :meth:`tracer_map` lists the result.
+
+        The table needs these columns:
+
+        - ``name``: name of the release, unique within the run.
+        - ``kind``: ``oae`` (adds alkalinity) or ``dor`` (removes DIC).
+        - ``lat``, ``lon``: position in degrees north and east.
+        - ``depth``, ``hsc``, ``vsc``: depth, horizontal and vertical scale in
+          meters, as in :class:`TracerPerturbation`. Use 0 for a point source.
+        - ``start``, ``end``: when the release starts and stops, as ISO dates
+          (``2012-05-01`` or ``2012-05-01 12:00``, without a time zone). A date
+          without a time is midnight at the start of that day, so a release over
+          all of May ends on ``2012-06-01``.
+        - ``rate`` or ``amount``: how much, always positive. ``rate`` is the flux,
+          in meq/s of alkalinity for ``oae`` and mmol/s of DIC for ``dor``;
+          ``amount`` is the total over the release, in meq or mmol. The table may
+          have both columns, but each row fills exactly one.
+
+        Any other column is ignored, but can be used in ``where``. Blank rows are
+        skipped. Anything else that is missing, blank or not understood raises a
+        ``ValueError`` that names the row or the release. Of the rows that ``where``
+        leaves out, only the number and layout of the cells is checked.
+
+        Parameters
+        ----------
+        table : str, Path or pd.DataFrame
+            The table, or the path of a CSV file (UTF-8, comma-separated) with it.
+        start_time : datetime
+            Start time of the ROMS model simulation.
+        end_time : datetime
+            End time of the ROMS model simulation.
+        where : mapping, optional
+            Selects the rows of one run: ``{"run": "B"}`` reads only the rows with
+            ``B`` in the column ``run``. With several columns, a row must match
+            all of them. Values are compared as text, so ``3`` and ``"3"`` are the
+            same, and ``"03"`` and ``"3.0"`` in a CSV file are not. The column must
+            have no blank cells. By default all rows are read.
+        grid : Grid, optional
+            Object representing the grid, used to check the release positions.
+        model_reference_date : datetime, optional
+            Reference date for converting absolute times to model-relative time.
+            Defaults to Jan 1, 2000.
+        include_marbl_bgc : bool, optional
+            Append the MARBL BGC tracers to the file's tracer axis, for a ROMS
+            build with both ``CDR_LITE`` and ``MARBL``. Defaults to False.
+
+        Returns
+        -------
+        CDRForcing
+            The CDR forcing with one release per selected row.
+
+        Examples
+        --------
+        >>> cdr = CDRForcing.from_table(
+        ...     "releases.csv",
+        ...     start_time=datetime(2012, 1, 1),
+        ...     end_time=datetime(2013, 1, 1),
+        ...     where={"run": "B"},
+        ... )
+        >>> cdr.save("cdr_forcing.nc")
+        >>> cdr.save_tracer_map("tracer_map.csv")
+        """
+        return cls(
+            grid=grid,
+            start_time=start_time,
+            end_time=end_time,
+            model_reference_date=model_reference_date,
+            releases=read_release_table(table, where),
+            include_marbl_bgc=include_marbl_bgc,
+        )
+
     def _resolve_tracer_schema(self) -> None:
         """Derive the file's tracer axis from the releases.
 
@@ -712,6 +858,58 @@ class CDRForcing(BaseModel):
     def ds(self) -> xr.Dataset:
         """The xarray dataset containing release metadata and forcing variables."""
         return self._ds
+
+    def tracer_map(self) -> pd.DataFrame:
+        """Table of which release feeds which tracer, and with how much.
+
+        One row per tracer that belongs to a release, in the order of the file's
+        tracer axis. An OAE release owns two tracers, so it has two rows. Releases
+        with ``tracer_set="marbl"`` feed the MARBL tracers, which belong to no
+        single release, and are not listed.
+
+        Everything is read from :attr:`ds`, not from the release objects. Use
+        :func:`roms_tools.cdr_tracer_map` for a saved forcing file.
+
+        Returns
+        -------
+        pd.DataFrame
+            - ``itrc``: 1-based position on the file's tracer axis, which is the
+              ROMS tracer index (as in :meth:`roms_layout`).
+            - ``tracer``, ``number``: name of the tracer, and its number *n*
+              within its kind, as in ``CDR_OAE_ALK<n>``.
+            - ``release``, ``kind``: the release that owns the tracer, and
+              ``oae``, ``dor`` or ``passive``.
+            - ``lat``, ``lon``, ``depth``, ``hsc``, ``vsc``: position and scales of
+              the release, in degrees and meters.
+            - ``start``, ``end``: when the release starts and stops, counting all it
+              releases, water included (missing if it releases nothing).
+            - ``amount``, ``units``: the tracer released over the whole file. The
+              sign is that of the flux: negative where a release removes DIC.
+
+        Raises
+        ------
+        ValueError
+            If no release has a tracer of its own, or :attr:`ds` was changed so that
+            a tracer is not fed by its own release alone.
+        """
+        return _build_tracer_map(self.ds, self.releases.time_interpolation)
+
+    def save_tracer_map(self, filepath: str | Path) -> Path:
+        """Save :meth:`tracer_map` to a CSV file.
+
+        Parameters
+        ----------
+        filepath : str | Path
+            Path of the CSV file.
+
+        Returns
+        -------
+        Path
+            The path of the saved file.
+        """
+        filepath = Path(filepath)
+        self.tracer_map().to_csv(filepath, index=False)
+        return filepath
 
     def plot_volume_flux(
         self,
@@ -1131,6 +1329,12 @@ class CDRForcing(BaseModel):
         """
         Compute integrated tracer quantities for all releases and return a DataFrame.
 
+        The totals are those of :attr:`ds`, not of the release objects. Its records
+        are interpolated or held (the releases' ``time_interpolation``) at the
+        start of each ROMS time step, and that value applies over the whole step.
+        For volume releases the volume flux and the concentration are read
+        separately and then multiplied, as in ROMS.
+
         Parameters
         ----------
         dt : float
@@ -1144,6 +1348,12 @@ class CDRForcing(BaseModel):
 
         Note
         ----
+        ROMS takes the value at the middle of a step, not at its start. The two
+        agree for step releases that start and end on a time step, and differ by
+        up to about one step's worth otherwise.
+
+        The columns are the tracers the releases themselves specify.
+
         In mixed forcings the ``ALK``/``DIC`` columns aggregate per-release
         meanings: a row's ALK/DIC may be the MARBL tracers (marbl releases),
         the release's OAE-pair tracers, or its DOR tracer (DIC-only cdr_lite
@@ -1152,26 +1362,49 @@ class CDRForcing(BaseModel):
 
         """
         # Reconstruct ROMS time stamps
-        _, rel_seconds = _reconstruct_roms_time_stamps(
+        time_stamps, rel_seconds = _reconstruct_roms_time_stamps(
             self.start_time, self.end_time, dt, self.model_reference_date
         )
+        if len(time_stamps) < 2:
+            raise ValueError("Need at least two ROMS time stamps to define intervals.")
+        steps = np.diff(rel_seconds)
+        read = partial(
+            _read_records,
+            np.array(time_stamps[:-1], dtype="datetime64[ns]"),
+            self.ds["time"].values,
+            time_interpolation=self.releases.time_interpolation,
+            model_reference_date=self.model_reference_date,
+        )
 
-        # Collect accounting results for all releases
+        # Total each release's own tracers in the dataset
+        assignments = _release_assignments(self.releases, self._tracer_schema)
+        itrc = {str(name): i for i, name in enumerate(self.ds.tracer_name.values)}
         records = []
         release_names = []
-        for release in self.releases:
-            result = release._do_accounting(rel_seconds, self.model_reference_date)
-            records.append(result)
-            release_names.append(getattr(release, "name", f"release_{len(records)}"))
+        for ncdr, release in enumerate(self.releases):
+            ds = self.ds.isel(ncdr=ncdr)
+            if self.release_type == ReleaseType.volume:
+                volume = read(ds["cdr_volume"].values)
+                tracers, keys = ds["cdr_tracer"], release.tracer_concentrations
+            else:
+                volume = 1.0
+                tracers, keys = ds["cdr_trcflx"], release.tracer_fluxes
+            tracer_names = {
+                role: name for name, role in assignments.get(release.name, ())
+            }
+            totals = {}
+            for key in keys:
+                if key in ("temp", "salt"):
+                    continue
+                series = tracers.isel(ntracers=itrc[tracer_names.get(key, key)])
+                totals[key] = np.sum(volume * read(series.values) * steps)
+            records.append(totals)
+            release_names.append(release.name)
 
         # Build DataFrame: rows = releases, columns = tracer names
         df = pd.DataFrame(records, index=release_names)
 
-        # Exclude temp and salt from units row and integrated totals
-        integrated_tracers = [col for col in df.columns if col not in ("temp", "salt")]
-
-        # Add a row of units only for integrated tracers. Columns come from
-        # each release's own tracer_set, so merge the models' tables (the
+        # Add a row of units. Columns come from each release's own tracer_set, so merge the models' tables (the
         # shared ALK/DIC keys carry identical integrated units in both).
         tracer_meta: dict[str, dict] = {}
         for tracer_set in self.releases.tracer_sets:
@@ -1181,16 +1414,13 @@ class CDRForcing(BaseModel):
                 )
             )
         units_row = {
-            col: tracer_meta.get(col, {}).get("units", "") for col in integrated_tracers
+            col: tracer_meta.get(col, {}).get("units", "") for col in df.columns
         }
 
         df_units = pd.DataFrame([units_row], index=["units"])
 
-        # Keep only integrated_tracers columns in df, drop temp and salt
-        df_integrated = df[integrated_tracers]
-
         # Concatenate units row on top
-        df_final = pd.concat([df_units, df_integrated])
+        df_final = pd.concat([df_units, df])
 
         # Store dt as metadata
         df_final.attrs["time_step"] = dt
@@ -1274,6 +1504,119 @@ class CDRForcing(BaseModel):
         params.pop("_tracer_metadata", None)
 
         return cls(grid=grid, **params)
+
+
+def cdr_tracer_map(filepath: str | Path, *, time_interpolation: bool) -> pd.DataFrame:
+    """Table of which release feeds which tracer in a saved CDR forcing file.
+
+    Parameters
+    ----------
+    filepath : str | Path
+        A NetCDF file written by :meth:`CDRForcing.save`.
+    time_interpolation : bool
+        How the run reads the file: True if it interpolates between records, False
+        if it holds each record until the next. The file does not say, and the
+        amounts depend on it: give the run's ``cdr_time_interpolation``.
+
+    Returns
+    -------
+    pd.DataFrame
+        The same table as :meth:`CDRForcing.tracer_map`.
+
+    Raises
+    ------
+    ValueError
+        If no release in the file has a tracer of its own, a tracer is fed by
+        another release than its own, or the records are not in order.
+    TypeError
+        If ``time_interpolation`` is not True or False.
+    """
+    if not isinstance(time_interpolation, bool | np.bool_):
+        raise TypeError(
+            f"`time_interpolation` must be True or False, got {time_interpolation!r}."
+        )
+    # cdr_time is a number of days, not a time difference to decode
+    with xr.open_dataset(filepath, decode_timedelta=False) as ds:
+        return _build_tracer_map(ds, time_interpolation)
+
+
+def _build_tracer_map(ds: xr.Dataset, time_interpolation: bool) -> pd.DataFrame:
+    """Build the table of :meth:`CDRForcing.tracer_map` from a forcing dataset."""
+    generated = [
+        (index, str(name), *parsed)
+        for index, name in enumerate(
+            ds["tracer_name"].values if "tracer_name" in ds else []
+        )
+        if (parsed := parse_generated_tracer(str(name))) is not None
+    ]
+    if not generated or "tracer_release" not in ds:
+        raise ValueError(
+            "Cannot map tracers to releases: the forcing does not name a release "
+            "for any of its tracers (`tracer_release`). Only releases with "
+            "tracer_set='cdr_lite' or 'passive' have their own tracers."
+        )
+    seconds = np.diff(ds["cdr_time"].values) * 86400.0
+    if seconds.size == 0 or np.any(seconds <= 0):
+        raise ValueError(
+            "Cannot map tracers to releases: `cdr_time` needs two or more records "
+            "in increasing order."
+        )
+
+    if "cdr_trcflx" in ds:
+        fluxes = ds["cdr_trcflx"].transpose("time", "ntracers", "ncdr").values
+        volumes = np.ones((ds.sizes["time"], ds.sizes["ncdr"]))
+    else:
+        fluxes = ds["cdr_tracer"].transpose("time", "ntracers", "ncdr").values
+        volumes = ds["cdr_volume"].transpose("time", "ncdr").values
+    times = ds["time"].values
+    release_names = [str(name) for name in ds["release_name"].values]
+
+    rows = []
+    for index, tracer, kind, number, units in generated:
+        owner = str(ds["tracer_release"].values[index])
+        if owner not in release_names:
+            raise ValueError(
+                f"Cannot map tracers to releases: {tracer} belongs to {owner!r}, "
+                "which is not a release of this forcing."
+            )
+        ncdr = release_names.index(owner)
+        if np.any(np.delete(fluxes[:, index], ncdr, axis=1)):
+            raise ValueError(
+                f"Cannot map tracers to releases: {tracer} is fed by releases other "
+                f"than {owner!r}."
+            )
+        # Tracer rate between consecutive records: its mean, and whether there is any
+        volume, tracers = volumes[:, ncdr, np.newaxis], fluxes[:, :, ncdr]
+        rate = volume * tracers
+        if time_interpolation:
+            # the product of two linear functions: Simpson's rule is exact
+            middle = (volume[:-1] + volume[1:]) * (tracers[:-1] + tracers[1:]) / 4
+            mean = (rate[:-1] + 4 * middle + rate[1:]) / 6
+            flows = (rate[:-1] != 0) | (middle != 0) | (rate[1:] != 0)
+        else:
+            mean = rate[:-1]
+            flows = mean != 0
+        active = np.flatnonzero(flows.any(axis=1))
+
+        rows.append(
+            {
+                "itrc": index + 1,
+                "tracer": tracer,
+                "number": number,
+                "release": owner,
+                "kind": kind,
+                "lat": ds["cdr_lat"].values[ncdr],
+                "lon": ds["cdr_lon"].values[ncdr],
+                "depth": ds["cdr_dep"].values[ncdr],
+                "hsc": ds["cdr_hsc"].values[ncdr],
+                "vsc": ds["cdr_vsc"].values[ncdr],
+                "start": times[active[0]] if active.size else pd.NaT,
+                "end": times[active[-1] + 1] if active.size else pd.NaT,
+                "amount": np.sum(mean[:, index] * seconds),
+                "units": units,
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def _validate_release_names(
