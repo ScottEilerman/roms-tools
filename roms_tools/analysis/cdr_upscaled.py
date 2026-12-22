@@ -68,9 +68,11 @@ class UpscaledCDR:
 
     - Domains are ordered child -> parent, i.e. each domain's footprint must lie
       strictly inside the next one's.
-    - The total carbon uptake is the sum of the domains' uptakes (flux-based and
+    - The total carbon uptake is the sum of the domains' values (flux-based and
       DIC-difference-based separately): each domain removes the part of the
-      perturbation that is in it.
+      perturbation that is in it. The DIC-difference-based value of a
+      ``"transfer"`` domain alone is its excess DIC, including carbon received
+      from its child; for this value, only the sum over all domains is an uptake.
     - The only real source is the release. The denominator of the combined
       efficiency is therefore the cumulative source of the domains with
       ``cdr_source_role == "release"`` only. The source of a ``"transfer"``
