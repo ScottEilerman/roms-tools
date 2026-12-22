@@ -60,7 +60,9 @@ def compute_cdr_metrics(
         that receives the child's boundary perturbation re-injected as a source
         (signed, not a new release): the sign checks are skipped and the efficiency
         variables are all-NaN, because the domain's source is not a release. Uptake
-        (tonnes CO2) is computed identically for both roles.
+        (tonnes CO2) is computed identically for both roles, but for a transfer the
+        DIC-difference-based value is the domain's excess DIC, including carbon
+        received from the child; its air-sea uptake is the flux-based value.
 
     Returns
     -------
@@ -74,7 +76,8 @@ def compute_cdr_metrics(
           ``ALK_source - DIC_source``; the efficiency denominator for a release,
           the net perturbation received for a transfer)
         - 'cdr_carbon_uptake_from_flux' (cumulative flux-based uptake, tonnes CO2)
-        - 'cdr_carbon_uptake_from_DIC_difference' (DIC-difference-based uptake, tonnes CO2)
+        - 'cdr_carbon_uptake_from_DIC_difference' (DIC-difference-based uptake, tonnes
+          CO2; for a transfer, the excess DIC including carbon received from the child)
 
         Both uptake variables carry a ``tonnes_co2_per_native_unit`` attribute (the
         scale applied to the native integrated carbon amount), and
@@ -241,6 +244,18 @@ def compute_cdr_metrics(
         description=("CO2-equivalent mass from the volume-integrated DIC difference"),
         tonnes_co2_per_native_unit=dic_scale,
     )
+    if source_role == "transfer":
+        # Only the label differs: `UpscaledCDR` sums this variable over all
+        # domains, so its name and values must not depend on the role.
+        ds_cdr["cdr_carbon_uptake_from_DIC_difference"].attrs.update(
+            long_name="Excess DIC, including carbon received from a child domain",
+            description=(
+                "CO2-equivalent mass from the volume-integrated DIC difference; for "
+                "source_role='transfer' this is the domain's excess DIC, including "
+                "carbon received from a child domain, and not its air-sea CO2 uptake, "
+                "which is cdr_carbon_uptake_from_flux"
+            ),
+        )
 
     ds_cdr.attrs["cdr_source_role"] = source_role
 
