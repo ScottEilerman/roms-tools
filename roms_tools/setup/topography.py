@@ -116,7 +116,8 @@ def add_topography(
           passage. An end is the water within 3 steps of the end cell of the chain.
         - ``cell_size_at_narrowest_km`` and ``width_at_narrowest_km``: the mean width of
           these cells, each the root of its area, and this width times their number. Of
-          several places with as few cells, the one nearest to the first point.
+          several places with as few cells, the one nearest to the first point, but more
+          than 6 steps from the end cells.
         - ``cross_section_before_km2`` and ``cross_section_after_km2``: the smallest
           cross-section that separates the two ends, if each cell counts with its depth
           times its width.
@@ -133,8 +134,10 @@ def add_topography(
         The numbers from the sill to the cross-sections are those of the water within 15
         cells of the chain, along eta_rho and along xi_rho; water farther to the side
         does not count. Such a number is the text "could not evaluate" if the chain is
-        too short to have two separate ends, or if the passage is so wide that it would
-        depend on the size of the ends or on how far to the side the water counts.
+        too short to have two separate ends, or if it is not that of the passage: if it
+        changes with ends of up to 6 steps, because the passage is too wide for them or
+        an end lies beside its narrowest place, or if the passage is wider than the water
+        that counts.
 
     Raises
     ------

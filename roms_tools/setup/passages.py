@@ -50,6 +50,10 @@ WINDOW_CELLS = 15
 # passage is.
 END_STEPS = 3
 
+# What separates the ends is recorded only if ends of up to this many steps give the same.
+# Otherwise it lies beside an end, and the end and not the passage sets the number.
+LARGEST_END_STEPS = 6
+
 # What is measured along a passage, in the order of the record
 _MEASURED_KEYS = (
     "sill_before_m",
@@ -606,20 +610,21 @@ def _smallest_cut(
 
     An end is the water at most ``END_STEPS`` from its cell. In a passage wider than the
     ring of cells round such an end, that ring is the smallest cut, whatever the width.
-    The cut then grows with the end, which tells it from a cut across the passage: the
-    result is None. It is None too if no cell lies between the two ends.
+    So the result is None unless larger ends are separated by the same weight. If they
+    are, it is the cut between the larger ends, which lies farther from the end cells. It
+    is None too if no cell lies between the larger ends.
     """
-    cut, check = (
+    cut, farther_cut = (
         _cut_between_ends(water, weight, start, end, steps)
-        for steps in (END_STEPS, END_STEPS + 1)
+        for steps in (END_STEPS, LARGEST_END_STEPS)
     )
     if (
         cut is None
-        or check is None
-        or not math.isclose(weight[cut].sum(), weight[check].sum(), rel_tol=1e-6)
+        or farther_cut is None
+        or not math.isclose(weight[cut].sum(), weight[farther_cut].sum(), rel_tol=1e-6)
     ):
         return None
-    return cut
+    return farther_cut
 
 
 def _cut_between_ends(
@@ -666,8 +671,10 @@ def _cut_between_ends(
     first, last = (number[between & area] for area in beside)
     n = np.count_nonzero(between)
     # The solver takes 32-bit integers. The cells beside an end separate it, so no flow
-    # is greater than their weight.
+    # is greater than their weight. What is no cell must let through more than any flow,
+    # or the cut could lie there.
     greatest = 2**30
+    unlimited = 2**31 - 1
     unit = weight[between].ravel()[first].sum() / greatest
     capacity = np.minimum(np.rint(weight[between] / unit), greatest)
 
@@ -676,9 +683,9 @@ def _cut_between_ends(
     source, sink = 2 * n, 2 * n + 1
     edges = [
         (np.arange(n), np.arange(n) + n, capacity),
-        (here + n, there, np.full(here.size, greatest)),
-        (np.full(first.size, source), first, np.full(first.size, greatest)),
-        (last + n, np.full(last.size, sink), np.full(last.size, greatest)),
+        (here + n, there, np.full(here.size, unlimited)),
+        (np.full(first.size, source), first, np.full(first.size, unlimited)),
+        (last + n, np.full(last.size, sink), np.full(last.size, unlimited)),
     ]
     tails, heads, capacities = (np.concatenate(column) for column in zip(*edges))
     graph = csr_matrix(
@@ -724,7 +731,8 @@ def check_passages_unchanged(
     for passage in record:
         chain = _decode_steps(passage["first_cell"], passage["steps"])
         window, near = _measuring_window(chain, changed.shape)
-        if (changed[window] & near).any():
+        # and the cells beside these, whose water decides what can be measured
+        if (changed[window] & ndimage.binary_dilation(near)).any():
             affected.append(passage["name"])
     if not affected and (changed & (before[ADDED_DEPTH_VAR].values > 0)).any():
         affected = [passage["name"] for passage in record]

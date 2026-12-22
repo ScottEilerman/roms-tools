@@ -144,6 +144,20 @@ def test_cell_size_at_the_narrowest_place():
     assert entry["width_at_narrowest_km"] == pytest.approx(3 * size)
 
 
+def test_narrowest_place_is_not_the_ring_round_an_end():
+    """The ring of nine cells round an end at the coast has as many as the strait."""
+    wet = np.ones((40, 60), dtype=bool)
+    wet[:8] = False
+    wet[17:, 25:36] = False
+    ds = _ds(wet)
+    ds["pn"][:, 17:44] /= 4  # twice the width in and beside the strait, not at the ends
+    passage = _passage([(8, 10), (8, 50)], least_depth=50)
+    (entry,) = _deepen(ds, np.full(wet.shape, 60.0), passage)[2]
+
+    assert entry["cells_across"] == 9
+    assert entry["cell_size_at_narrowest_km"] == pytest.approx(2 * WIDTH / 1e3)
+
+
 def test_strait_that_bends():
     """The strait leads along eta_rho 5 and 6, then up along xi_rho 20 and 21."""
     wet = np.zeros((40, 40), dtype=bool)
@@ -172,6 +186,37 @@ def test_strait_that_bends():
     # without the point in the bend, the way is too far from the line
     with pytest.raises(ValueError, match=r"'Strait'.*no path over water.*Add points"):
         _deepen(_ds(wet), h, _passage([cells[0], cells[-1]], least_depth=50))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_one_cell_beside_an_end(reverse):
+    """The only cell that leads away from an end is the smallest cut."""
+    channel = np.zeros((21, 40), dtype=bool)
+    channel[10, 5:] = True
+    channel[:, 25:] = True
+    bay = _strait(10)
+    bay[:, :11] = False
+    bay[9:12, 11:15] = True
+    for wet, xi_start in ((channel, 5), (bay, 12)):
+        cells = [(10, xi_start), (10, 34)]
+        h = np.full(wet.shape, 60.0)
+        passage = _passage(cells[::-1] if reverse else cells, least_depth=50)
+        (entry,) = _deepen(_ds(wet), h, passage)[2]
+        assert entry["cells_across"] == 1
+        assert entry["width_at_narrowest_km"] == pytest.approx(WIDTH / 1e3)
+        for name in ("before", "after"):
+            area = entry[f"cross_section_{name}_km2"]
+            assert area == pytest.approx(60 * WIDTH / 1e6)
+
+
+def test_slope_at_the_limit_is_not_rounded_above_it():
+    """Next to the chain, the slope is the limit itself."""
+    wet = _strait(slice(9, 12))
+    h = _ridge(wet.shape)
+    for least_depth in np.linspace(40, 99, 60):
+        passage = _passage([(10, 5), (10, 34)], least_depth)
+        after = _deepen(_ds(wet), h, passage)[0]
+        assert 0.2 - 1e-9 < _largest_slope(after) <= RMAX
 
 
 def test_strait_one_cell_wide():
@@ -362,14 +407,14 @@ class TestCouldNotEvaluate:
         for key in ("sill_before_m", "sill_after_m", *self.CUTS):
             assert entry[key] == COULD_NOT_EVALUATE
 
-    @pytest.mark.parametrize("n_steps", [1, 6, 7, 9, 10])
+    @pytest.mark.parametrize("n_steps", [1, 6, 7, 13, 14])
     def test_short_chain(self, n_steps):
-        """Ends of up to four steps need a cell between them."""
-        entry = self._entry(_strait(slice(9, 12)), [(10, 15), (10, 15 + n_steps)])
+        """Ends of up to six steps need a cell between them."""
+        entry = self._entry(_strait(slice(9, 12)), [(10, 12), (10, 12 + n_steps)])
         assert len(entry["steps"]) == n_steps
         assert entry["sill_after_m"] == 100
         for key in self.CUTS:
-            assert (entry[key] == COULD_NOT_EVALUATE) == (n_steps < 10)
+            assert (entry[key] == COULD_NOT_EVALUATE) == (n_steps < 14)
 
     @pytest.mark.parametrize("coast", [0, 5])
     def test_passage_wider_than_its_ends(self, coast):
@@ -378,6 +423,22 @@ class TestCouldNotEvaluate:
         wet[:coast] = False
         entry = self._entry(wet, [(coast + 6, 15), (coast + 6, 45)])
         assert entry["sill_after_m"] == 100
+        for key in self.CUTS:
+            assert entry[key] == COULD_NOT_EVALUATE
+
+    @pytest.mark.parametrize(
+        "n_land_rows, land, row",
+        [
+            (0, [(26, 14), (29, 19), (30, 20), (31, 11)], 30),
+            (8, [(9, 19), (13, 15)], 8),
+        ],
+    )
+    def test_islands_beside_an_end(self, n_land_rows, land, row):
+        """Ends of 3 and 4 steps give the same number here, 16 and 9, by chance."""
+        wet = np.ones((60, 60), dtype=bool)
+        wet[:n_land_rows] = False
+        wet[tuple(np.transpose(land))] = False
+        entry = self._entry(wet, [(row, 15), (row, 45)])
         for key in self.CUTS:
             assert entry[key] == COULD_NOT_EVALUATE
 
@@ -404,14 +465,14 @@ class TestCouldNotEvaluate:
         area = (2 * WINDOW_CELLS + 1) * 6 * WIDTH / 1e6
         assert entry["cross_section_after_km2"] == pytest.approx(area)
 
-    @pytest.mark.parametrize("xi_end", [20, 21, 22, 23, 24, 34])
+    @pytest.mark.parametrize("xi_end", [20, 22, 24, 25, 34])
     def test_end_beside_the_narrows(self, xi_end):
         """The end covers the narrows, three cells wide at xi_rho 20, and more."""
         wet = _strait(slice(6, 15))
         wet[:, 20] = False
         wet[9:12, 20] = True
         entry = self._entry(wet, [(10, 5), (10, xi_end)])
-        assert entry["cells_across"] == (COULD_NOT_EVALUATE if xi_end < 23 else 3)
+        assert entry["cells_across"] == (COULD_NOT_EVALUATE if xi_end < 25 else 3)
 
 
 def test_water_far_from_the_chain_does_not_count():
@@ -528,16 +589,17 @@ def test_check_passages_unchanged():
 
     for name in ("h", "mask_rho"):
         after = before.copy(deep=True)
-        after[name][edge + 1 :] += 1
+        after[name][edge + 2 :] += 1
         check_passages_unchanged(before, after, "This", "Do that.")
-        after[name][edge, 20] += 1
+        # water beside the window decides what can be measured in it
+        after[name][edge + 1, 20] += 1
         with pytest.raises(ValueError, match=r"This changes .*'Strait'.* Do that\."):
             check_passages_unchanged(before, after, "This", "Do that.")
 
     # a cell that was deepened beyond the window
-    before["h_added"][edge + 2, 20] = 1
+    before["h_added"][edge + 3, 20] = 1
     after = before.copy(deep=True)
-    after["h"][edge + 2, 20] += 1
+    after["h"][edge + 3, 20] += 1
     with pytest.raises(ValueError, match="'Strait'"):
         check_passages_unchanged(before, after, "This", "Do that.")
 
