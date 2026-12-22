@@ -1,5 +1,6 @@
 import copy
 import importlib.metadata
+import json
 import logging
 import textwrap
 from pathlib import Path
@@ -11,6 +12,7 @@ import numpy.testing as npt
 import pandas as pd
 import pytest
 import xarray as xr
+import yaml
 from matplotlib.collections import PathCollection, QuadMesh
 from scipy.ndimage import label
 from shapely.geometry import box
@@ -365,6 +367,7 @@ def test_from_file_reversed_angle_warning_for_grid_from_another_tool(tmp_path, c
         "grid_with_gshhs_coastlines",
         "grid_with_emod_data",
         "grid_with_closed_channels",
+        "grid_with_closed_areas",
     ],
 )
 def test_successful_initialization_with_topography(grid_fixture, request):
@@ -508,6 +511,7 @@ def test_grid_straddle_crosses_meridian():
         "grid_with_gshhs_coastlines",
         "grid_with_emod_data",
         "grid_with_closed_channels",
+        "grid_with_closed_areas",
     ],
 )
 def test_roundtrip_netcdf(grid_fixture, tmp_path, request):
@@ -563,6 +567,7 @@ def test_grid_save_netcdf3_64bit_data(counter_clockwise_rotated_grid, tmp_path):
         "grid_with_gshhs_coastlines",
         "grid_with_emod_data",
         "grid_with_closed_channels",
+        "grid_with_closed_areas",
     ],
 )
 def test_roundtrip_yaml(grid_fixture, tmp_path, request):
@@ -600,6 +605,7 @@ def test_roundtrip_yaml(grid_fixture, tmp_path, request):
         "grid_with_gshhs_coastlines",
         "grid_with_emod_data",
         "grid_with_closed_channels",
+        "grid_with_closed_areas",
     ],
 )
 def test_roundtrip_from_file_yaml(grid_fixture, tmp_path, request):
@@ -632,6 +638,7 @@ def test_roundtrip_from_file_yaml(grid_fixture, tmp_path, request):
         "grid_with_gshhs_coastlines",
         "grid_with_emod_data",
         "grid_with_closed_channels",
+        "grid_with_closed_areas",
     ],
 )
 def test_files_have_same_hash(grid_fixture, tmp_path, request):
@@ -1095,6 +1102,159 @@ def test_close_narrow_channel_integration():
 
     kwargs["mask_shapefile"] = shapefile
     _assert_closing_only(Grid(**kwargs), Grid(**kwargs, close_narrow_channels=True))
+
+
+CLOSED_AREAS_GRID = {
+    "nx": 40,
+    "ny": 20,
+    "size_x": 1000,
+    "size_y": 500,
+    "center_lon": -6.5,
+    "center_lat": 36,
+    "N": 3,
+}
+GIBRALTAR = {"name": "Strait of Gibraltar", "lon": [-5.9, -5.3], "lat": [35.7, 36.3]}
+
+
+def test_closed_areas_cut_off_the_mediterranean():
+    without = Grid(**CLOSED_AREAS_GRID)
+    grid = Grid(**CLOSED_AREAS_GRID, closed_areas=[GIBRALTAR])
+
+    def mediterranean(ds, name):
+        lon = (ds[name.replace("mask", "lon")] + 180) % 360 - 180
+        return ds[name].where(lon > -5.2, 0)
+
+    for name in ("mask_rho", "mask_u", "mask_v", "mask_coarse"):
+        assert mediterranean(without.ds, name).any()
+        assert not mediterranean(grid.ds, name).any()
+        assert grid.ds[name].any()
+
+    (area,) = json.loads(grid.ds.attrs["closed_areas"])
+    (basin,) = json.loads(grid.ds.attrs["closed_areas_filled_basins"])
+    assert area["cells_closed"] > 0
+    assert basin["cells"] > 100
+    assert basin["lon"] - 360 > -5.2
+    assert 35 < basin["lat"] < 38
+
+
+@pytest.mark.parametrize("format", ["NETCDF4", "NETCDF3_64BIT_DATA"])
+def test_closed_areas_record_survives_netcdf(grid_with_closed_areas, tmp_path, format):
+    path = tmp_path / "grid.nc"
+    grid_with_closed_areas.save(path, format=format)
+
+    loaded = Grid(filename=path)
+
+    assert loaded.closed_areas == grid_with_closed_areas.closed_areas
+    for name in ("closed_areas", "closed_areas_filled_basins"):
+        assert json.loads(loaded.ds.attrs[name])
+        assert loaded.ds.attrs[name] == grid_with_closed_areas.ds.attrs[name]
+
+
+def test_closed_areas_in_yaml(tmp_path):
+    """The YAML holds the option, and only if something is closed."""
+    path = tmp_path / "grid.yaml"
+
+    Grid(**CLOSED_AREAS_GRID, closed_areas=[GIBRALTAR]).to_yaml(path)
+    *_, data = yaml.safe_load_all(path.read_text())
+    assert data["Grid"]["closed_areas"] == [GIBRALTAR]
+
+    for closed_areas in (None, []):
+        Grid(**CLOSED_AREAS_GRID, closed_areas=closed_areas).to_yaml(path)
+        assert "closed_areas" not in path.read_text()
+
+
+def test_update_mask_keeps_replaces_and_removes_closed_areas():
+    without = Grid(**CLOSED_AREAS_GRID)
+    grid = Grid(**CLOSED_AREAS_GRID, closed_areas=[GIBRALTAR])
+    closed = grid.ds.copy(deep=True)
+    bay = {"name": "Bay", "lon": [-6.6, -6.2], "lat": [36.3, 36.9]}
+
+    # without the argument, the areas stay closed
+    grid.update_mask()
+    assert grid.closed_areas == [GIBRALTAR]
+    xr.testing.assert_identical(grid.ds, closed)
+
+    # an area that holds no water raises and changes nothing
+    with pytest.raises(ValueError, match="'Iberia'"):
+        grid.update_mask(
+            close_narrow_channels=True,
+            closed_areas=[{"name": "Iberia", "lon": [-5, -4], "lat": [37.5, 38]}],
+        )
+    assert grid.closed_areas == [GIBRALTAR]
+    assert grid.close_narrow_channels is False
+    xr.testing.assert_identical(grid.ds, closed)
+
+    # a list replaces them
+    grid.update_mask(closed_areas=[bay])
+    xr.testing.assert_identical(
+        grid.ds.mask_coarse,
+        Grid(**CLOSED_AREAS_GRID, closed_areas=[bay]).ds.mask_coarse,
+    )
+    assert grid.closed_areas == [bay]
+    assert "Gibraltar" not in grid.ds.attrs["closed_areas"]
+    assert grid.ds.attrs["closed_areas_filled_basins"] == "[]"
+
+    # an empty list opens everything
+    grid.update_mask(closed_areas=[])
+    assert grid.closed_areas is None
+    assert grid.ds.attrs == without.ds.attrs
+    for name in ("mask_rho", "mask_u", "mask_v", "mask_coarse"):
+        xr.testing.assert_identical(grid.ds[name], without.ds[name])
+
+
+def test_update_mask_keeps_closed_areas_of_a_grid_file(
+    grid_with_closed_areas, tmp_path
+):
+    path = tmp_path / "grid.nc"
+    grid_with_closed_areas.save(path)
+    grid = Grid(filename=path)
+
+    grid.update_mask()
+
+    xr.testing.assert_equal(grid.ds.mask_rho, grid_with_closed_areas.ds.mask_rho)
+    assert grid.closed_areas == grid_with_closed_areas.closed_areas
+
+
+def test_closed_areas_with_filename_raises(grid_with_closed_areas, tmp_path):
+    """The mask of a grid file is not made again, so the areas would be ignored."""
+    path = tmp_path / "grid.nc"
+    grid_with_closed_areas.save(path)
+
+    with pytest.raises(ValueError, match="cannot be combined with `filename`"):
+        Grid(filename=path, closed_areas=[GIBRALTAR])
+
+    # an empty list asks for nothing
+    loaded = Grid(filename=path, closed_areas=[])
+    assert loaded.closed_areas == grid_with_closed_areas.closed_areas
+
+
+def test_closed_areas_of_an_external_grid_file_in_yaml(tmp_path):
+    """The YAML of a grid from another tool holds only its file name, so it cannot hold
+    areas that were closed after loading the file.
+    """
+    external = tmp_path / "external.nc"
+    ds = Grid(**CLOSED_AREAS_GRID).ds.copy()
+    del ds.attrs["size_x"]
+    ds.to_netcdf(external)
+    grid = Grid(filename=external)
+    grid.to_yaml(tmp_path / "external.yaml")
+
+    grid.update_mask(closed_areas=[GIBRALTAR])
+    with pytest.raises(ValueError, match="Save the grid with `save`"):
+        grid.to_yaml(tmp_path / "closed.yaml")
+
+    # as the message says
+    grid.save(tmp_path / "closed.nc")
+    saved = Grid(filename=tmp_path / "closed.nc")
+    saved.to_yaml(tmp_path / "closed.yaml")
+    from_yaml = Grid.from_yaml(tmp_path / "closed.yaml")
+    assert from_yaml.closed_areas == [GIBRALTAR]
+    xr.testing.assert_equal(from_yaml.ds.mask_rho, grid.ds.mask_rho)
+
+    # opening them again is lost in the same way
+    saved.update_mask(closed_areas=[])
+    with pytest.raises(ValueError, match="Save the grid with `save`"):
+        saved.to_yaml(tmp_path / "opened.yaml")
 
 
 def test_add_mask_shapefile_without_land_in_domain(tmp_path):

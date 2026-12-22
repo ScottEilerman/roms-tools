@@ -21,7 +21,7 @@ from roms_tools.constants import (
     validate_convention,
 )
 from roms_tools.plot import plot, plot_topography_comparison
-from roms_tools.setup.mask import add_mask, add_velocity_masks
+from roms_tools.setup.mask import add_mask, add_velocity_masks, get_closed_areas
 from roms_tools.setup.topography import add_topography, custom_topography_near_grid
 from roms_tools.setup.utils import (
     Timed,
@@ -111,6 +111,35 @@ class Grid:
     close_narrow_channels : bool, optional
         Whether to close narrow water channels in the mask after it is generated.
         The default is False.
+    closed_areas : list of dict, optional
+        Named areas whose water becomes land, for example to close a strait. Each is a
+        mapping with exactly these keys:
+
+        - "name" (str): A name for the area, different from the others.
+        - "lon" (list of two numbers): The western and the eastern edge, in degrees,
+          both within [-180, 180] or both within [0, 360]. Either works for any grid. The
+          area runs eastward from the first value to the second, so one that crosses
+          the dateline or the prime meridian is written like ``[170, -170]`` or
+          ``[350, 10]``. It is at most 180 degrees wide, or the full circle.
+        - "lat" (list of two numbers): The southern and the northern edge, in degrees.
+
+        For example, ``[{"name": "Strait of Gibraltar", "lon": [-5.9, -5.3], "lat":
+        [35.7, 36.3]}]``.
+
+        Every cell whose rho-point lies in an area or on its edge becomes land, before
+        narrow channels are closed and enclosed basins are filled. The fill keeps only
+        the largest water body, so a sea that a closed strait cuts off becomes land too.
+        At the edge of the grid, let an area reach beyond it: water left open along the
+        outermost cells still joins the two sides when basins are filled, so the sea
+        stays water.
+
+        An area without any water raises an error. Areas may overlap; a cell in two of
+        them counts for the first. The number of cells each area closed, and the water
+        bodies cut off, are recorded in the global attributes "closed_areas" and
+        "closed_areas_filled_basins" of the grid dataset, as JSON text.
+
+        The default is None, which closes nothing, as does an empty list. Not accepted
+        together with `filename`: use `update_mask` on the loaded grid.
     hmin : float, optional
        The minimum ocean depth (in meters). The default is 5.0.
     N : int, optional
@@ -177,6 +206,8 @@ class Grid:
     close_narrow_channels: bool = False
     """Whether to close narrow water channels in the mask.
     Default is False."""
+    closed_areas: list[dict[str, Any]] | None = None
+    """Named areas whose water becomes land."""
     hmin: float = 5.0
     """The minimum ocean depth (in meters)."""
     verbose: bool = False
@@ -208,6 +239,13 @@ class Grid:
                 raise ValueError(
                     f"Unexpected parameter included with `filename`: {extra}.\n"
                     + " Either `filename` or (`nx`, `ny`, `size_x`, `size_y`, `center_lon`, `center_lat`) are accepted."
+                )
+
+            if self.closed_areas:
+                raise ValueError(
+                    "`closed_areas` cannot be combined with `filename`: the mask is read "
+                    "from the file. Load the grid without it, then call "
+                    "`update_mask(closed_areas=...)`."
                 )
 
             loaded = type(self)._from_file(
@@ -249,6 +287,7 @@ class Grid:
             self.update_mask(
                 mask_shapefile=self.mask_shapefile,
                 close_narrow_channels=self.close_narrow_channels,
+                closed_areas=self.closed_areas,
                 verbose=self.verbose,
             )
 
@@ -301,6 +340,7 @@ class Grid:
         mask_shapefile: str | Path | None = None,
         close_narrow_channels: bool | None = None,
         verbose: bool = False,
+        closed_areas: list[dict[str, Any]] | None = None,
     ) -> None:
         """
         Update the land mask of the current grid dataset.
@@ -308,9 +348,10 @@ class Grid:
         The following steps are executed:
 
         1. Infer mask from coastlines
-        2. Close narrow channels if requested
-        3. Fill enclosed basins
-        4. Update dataset stored in `self.ds`.
+        2. Close the named areas if any
+        3. Close narrow channels if requested
+        4. Fill enclosed basins
+        5. Update dataset stored in `self.ds`.
 
         Parameters
         ----------
@@ -322,6 +363,10 @@ class Grid:
             the value from `self.close_narrow_channels`. Default is `None`.
         verbose : bool, default False
             If True, prints timing and progress information.
+        closed_areas : list of dict, optional
+            Named areas whose water becomes land, as described in :class:`Grid`. They
+            replace the areas in `self.closed_areas`. If `None`, those stay closed; an
+            empty list closes nothing. Default is `None`.
 
         Returns
         -------
@@ -329,6 +374,7 @@ class Grid:
             Updates the `self.ds` attribute in place with the new mask.
 
         """
+        had_closed_areas = bool(self.closed_areas)
         # Determine if we should close narrow channels
         should_close = (
             close_narrow_channels
@@ -340,14 +386,22 @@ class Grid:
                 self.ds,
                 shapefile=mask_shapefile,
                 close_narrow_channels=should_close,
+                closed_areas=(
+                    closed_areas if closed_areas is not None else self.closed_areas
+                ),
                 verbose=verbose,
             )
             self.ds = ds
             self.mask_shapefile = mask_shapefile
             self.close_narrow_channels = should_close
+            self.closed_areas = get_closed_areas(ds)
 
         # Update velocity masks after modifying mask_rho
         add_velocity_masks(self.ds)
+        # Closed areas must be closed in mask_coarse as well. Other changes of the mask
+        # leave it as it was.
+        if (had_closed_areas or self.closed_areas) and "mask_coarse" in self.ds:
+            self._coarsen()
 
     def update_topography(
         self,
@@ -1098,10 +1152,19 @@ class Grid:
 
         grid.close_narrow_channels = close_narrow_channels
 
+        grid.closed_areas = get_closed_areas(ds)
+
         return grid
 
     def grid_to_dict(self) -> dict:
-        """Put all grid parameters into a dictionary."""
+        """Put all grid parameters into a dictionary.
+
+        Raises
+        ------
+        ValueError
+            If only the grid's file name can be recorded, and `closed_areas` were
+            changed after loading the file.
+        """
         data = asdict(self)
         data = pop_grid_data(data)
 
@@ -1110,6 +1173,16 @@ class Grid:
         if any(
             data[k] is None for k in ["size_x", "size_y", "topography_source", "hmin"]
         ):
+            if os.path.exists(data["filename"]):
+                with xr.open_dataset(data["filename"]) as ds:
+                    areas_in_file = get_closed_areas(ds)
+                if areas_in_file != self.closed_areas:
+                    raise ValueError(
+                        "This grid can be recorded only by the name of its file, "
+                        f"{data['filename']}, whose mask was made with other "
+                        "`closed_areas`. Save the grid with `save`, load the new file "
+                        "with `Grid(filename=...)`, and use that grid."
+                    )
             data = {"filename": os.path.abspath(data["filename"])}
         elif "filename" in data:
             del data["filename"]

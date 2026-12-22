@@ -2945,7 +2945,11 @@ def normalize_paths(value: Any) -> Any:
     if isinstance(value, list):
         return [normalize_paths(v) for v in value]
     if isinstance(value, dict):
-        return {k: normalize_paths(v) for k, v in value.items()}
+        # The names in a grid's `closed_areas` are text, even with a "/" in them
+        return {
+            k: v if k == "closed_areas" else normalize_paths(v)
+            for k, v in value.items()
+        }
     return value
 
 
@@ -3265,6 +3269,9 @@ def pop_grid_data(grid_data: dict[str, Any]) -> dict[str, Any]:
     ]:
         if grid_data.get(key) in (None, default):
             grid_data.pop(key, None)
+    # Likewise closed areas, only if there are any
+    if not grid_data.get("closed_areas"):
+        grid_data.pop("closed_areas", None)
     return grid_data
 
 

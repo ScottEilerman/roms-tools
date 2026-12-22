@@ -1,16 +1,17 @@
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import netCDF4
 import numpy as np
 import xarray as xr
 from scipy.interpolate import LinearNDInterpolator, griddata, interp1d
+from scipy.ndimage import label
 from scipy.spatial import Delaunay, QhullError
 
 from roms_tools.setup.grid import Grid
-from roms_tools.setup.mask import add_velocity_masks
+from roms_tools.setup.mask import add_velocity_masks, in_closed_areas
 from roms_tools.setup.topography import clip_depth
 from roms_tools.setup.utils import (
     Timed,
@@ -43,7 +44,11 @@ def align_grids(
     To update the child grid mask and ensure consistency with the parent grid, this function performs
     the following steps:
 
-       1. Adjusts the child mask to ensure consistency with the parent mask.
+       1. Adjusts the child mask to ensure consistency with the parent mask. The child
+          grid's ``closed_areas`` stay closed, and so does the water they cut off, where
+          the parent has water. The parent grid's ``closed_areas`` do not apply to the
+          child grid, and a warning names those where the child has water: give them to
+          both grids if both should be closed.
        2. Recomputes the coarse mask and the u- and v-point masks (``mask_coarse``,
           ``mask_u`` and ``mask_v``) from the new ``mask_rho``.
 
@@ -83,6 +88,9 @@ def align_grids(
     ValueError
         If any ocean point of the child grid lies outside the parent grid.
     """
+    # raises if the parent cannot be recorded, so do it before changing the child
+    parent_info = parent_grid.grid_to_dict()
+
     boundaries = check_and_set_boundaries(boundaries, child_grid.ds.mask_rho)
 
     parent_grid_ds, child_grid_ds = _prepare_grid_datasets(parent_grid, child_grid)
@@ -92,7 +100,9 @@ def align_grids(
     child_grid.ds = _apply_child_modification(
         parent_grid,
         child_grid,
-        modifier=lambda p, c: modify_child_mask(p, c, boundaries),  # type: ignore[arg-type]
+        modifier=lambda p, c: modify_child_mask(
+            p, c, boundaries, child_grid.closed_areas
+        ),
         modifier_name="mask",
         verbose=verbose,
     )
@@ -100,6 +110,7 @@ def align_grids(
     # re-derive the coarse and velocity masks from the new mask
     child_grid._coarsen()
     add_velocity_masks(child_grid.ds)
+    _warn_if_open_in_child(parent_grid, child_grid)
 
     # Call Grid update_topography, then modify the child topography:
     child_grid.ds = _apply_child_modification(
@@ -112,7 +123,7 @@ def align_grids(
         verbose=verbose,
     )
 
-    child_grid.parent_info = parent_grid.grid_to_dict()
+    child_grid.parent_info = parent_info
 
     return child_grid
 
@@ -488,6 +499,22 @@ def _check_child_outside_parent(
         )
 
 
+def _warn_if_open_in_child(parent_grid: Grid, child_grid: Grid) -> None:
+    """Warn if the child grid has water in the parent grid's closed areas."""
+    wet = child_grid.ds["mask_rho"].values > 0
+    open_areas = [
+        area["name"]
+        for area in parent_grid.closed_areas or []
+        if (in_closed_areas(child_grid.ds, [area]) & wet).any()
+    ]
+    if open_areas:
+        logging.warning(
+            "The child grid has water in these `closed_areas` of the parent grid: "
+            f"{', '.join(map(repr, open_areas))}. Give them to the child grid too if "
+            "they should be closed there."
+        )
+
+
 def _finalize_grid_datasets(
     parent_grid_ds: xr.Dataset, child_grid_ds: xr.Dataset
 ) -> tuple[xr.Dataset, xr.Dataset]:
@@ -700,6 +727,7 @@ def modify_child_mask(
     parent_grid_ds: xr.Dataset,
     child_grid_ds: xr.Dataset,
     boundaries: dict = {"south": True, "east": True, "north": True, "west": True},
+    closed_areas: list[dict[str, Any]] | None = None,
 ) -> xr.Dataset:
     """Adjust the child gridmask to align with the parent grid.
 
@@ -721,6 +749,10 @@ def modify_child_mask(
         - `"west"` (bool): Whether to adjust the western boundary.
         Defaults to modifying all boundaries.
 
+    closed_areas : list of dict, optional
+        The child grid's `closed_areas`. The parent's mask reopens neither them nor
+        water that is cut off from all of the child's own water.
+
     Returns
     -------
     xarray.Dataset
@@ -736,8 +768,17 @@ def modify_child_mask(
     attrs = child_grid_ds["mask_rho"].attrs
 
     mask = xr.where(child_mask >= 0.5, 1, 0).astype("int32")
+    if closed_areas:
+        mask.values[in_closed_areas(child_grid_ds, closed_areas)] = 0
     # mask edge points that have land just inside them
-    child_grid_ds["mask_rho"] = mask * handle_boundaries(mask.copy())
+    mask = mask * handle_boundaries(mask.copy())
+    if closed_areas:
+        # Where the closures cut off a sea, only the parent has water. Drop what the
+        # blend took of it: the bodies without any of the child's own water.
+        bodies, _ = label(mask.values)
+        own = np.unique(bodies[child_grid_ds["mask_rho"].values > 0])
+        mask.values[~np.isin(bodies, own)] = 0
+    child_grid_ds["mask_rho"] = mask
     child_grid_ds["mask_rho"].attrs = attrs
 
     return child_grid_ds
