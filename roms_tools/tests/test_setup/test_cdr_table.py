@@ -212,14 +212,15 @@ class TestFromTable:
         assert CDRForcing.from_table(frame, START, END).ds.identical(from_csv.ds)
 
     def test_spreadsheet_csv(self, tmp_path):
-        """A byte order mark, blank rows and columns, padding and Windows line ends
-        change nothing.
+        """A byte order mark, blank rows and columns, padding, capitals in the kind
+        and Windows line ends change nothing.
         """
         lines = [
             ", ".join(line.split(",")) + " ,," for line in TABLE.strip().splitlines()
         ]
         lines.insert(3, ",,,")
-        text = "\r\n".join([*lines, "," * 13, "", ""])
+        text = "\r\n".join([*lines, "," * 13, "", ""]).replace(" oae", " OAE")
+        assert text.count("OAE") == 3
         path = write(tmp_path, text, encoding="utf-8-sig", newline="")
         assert path.read_bytes().startswith(b"\xef\xbb\xbf")
         spreadsheet = CDRForcing.from_table(path, START, END)
@@ -662,3 +663,4 @@ class TestTracerMap:
         assert generated["CDR_OAE_ALK12"] == ("oae", 12, "meq")
         assert generated["CDR_OAE_DIC12"] == ("oae", 12, "mmol")
         assert generated["CDR_DOR_DIC1"] == ("dor", 1, "mmol")
+        assert parse_generated_tracer("12") is None
