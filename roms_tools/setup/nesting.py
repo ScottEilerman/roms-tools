@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import netCDF4
 import numpy as np
@@ -10,7 +10,11 @@ from scipy.interpolate import LinearNDInterpolator, griddata, interp1d
 from scipy.spatial import Delaunay, QhullError
 
 from roms_tools.setup.grid import Grid
-from roms_tools.setup.mask import add_velocity_masks
+from roms_tools.setup.mask import (
+    _fill_enclosed_basins,
+    add_velocity_masks,
+    in_closed_areas,
+)
 from roms_tools.setup.topography import clip_depth
 from roms_tools.setup.utils import (
     Timed,
@@ -43,7 +47,10 @@ def align_grids(
     To update the child grid mask and ensure consistency with the parent grid, this function performs
     the following steps:
 
-       1. Adjusts the child mask to ensure consistency with the parent mask.
+       1. Adjusts the child mask to ensure consistency with the parent mask. The child
+          grid's ``closed_areas`` stay closed, and so does the water they cut off, where
+          the parent has water. The parent grid's ``closed_areas`` do not apply to the
+          child grid: give them to both grids if both should be closed.
        2. Recomputes the coarse mask and the u- and v-point masks (``mask_coarse``,
           ``mask_u`` and ``mask_v``) from the new ``mask_rho``.
 
@@ -92,7 +99,9 @@ def align_grids(
     child_grid.ds = _apply_child_modification(
         parent_grid,
         child_grid,
-        modifier=lambda p, c: modify_child_mask(p, c, boundaries),  # type: ignore[arg-type]
+        modifier=lambda p, c: modify_child_mask(
+            p, c, boundaries, child_grid.closed_areas
+        ),
         modifier_name="mask",
         verbose=verbose,
     )
@@ -700,6 +709,7 @@ def modify_child_mask(
     parent_grid_ds: xr.Dataset,
     child_grid_ds: xr.Dataset,
     boundaries: dict = {"south": True, "east": True, "north": True, "west": True},
+    closed_areas: list[dict[str, Any]] | None = None,
 ) -> xr.Dataset:
     """Adjust the child gridmask to align with the parent grid.
 
@@ -721,6 +731,10 @@ def modify_child_mask(
         - `"west"` (bool): Whether to adjust the western boundary.
         Defaults to modifying all boundaries.
 
+    closed_areas : list of dict, optional
+        The child grid's `closed_areas`. The parent's mask does not reopen them, and
+        only the largest water body is kept, as when the child's own mask was made.
+
     Returns
     -------
     xarray.Dataset
@@ -736,8 +750,14 @@ def modify_child_mask(
     attrs = child_grid_ds["mask_rho"].attrs
 
     mask = xr.where(child_mask >= 0.5, 1, 0).astype("int32")
+    if closed_areas:
+        mask.values[in_closed_areas(child_grid_ds, closed_areas)] = 0
     # mask edge points that have land just inside them
-    child_grid_ds["mask_rho"] = mask * handle_boundaries(mask.copy())
+    mask = mask * handle_boundaries(mask.copy())
+    if closed_areas:
+        # the parent may be wet over a basin that the closures cut off from the child
+        _fill_enclosed_basins(mask.values)
+    child_grid_ds["mask_rho"] = mask
     child_grid_ds["mask_rho"].attrs = attrs
 
     return child_grid_ds

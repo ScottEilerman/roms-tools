@@ -1,16 +1,28 @@
+import json
 import logging
+import math
 import time
 import warnings
+from collections.abc import Mapping, Sequence
+from numbers import Real
 from pathlib import Path
+from typing import Any
 
 import geopandas as gpd
 import numpy as np
 import regionmask
 import xarray as xr
-from scipy.ndimage import label
+from scipy.ndimage import distance_transform_edt, label, maximum_position
 
 from roms_tools.setup.utils import handle_boundaries
 from roms_tools.utils import interpolate_from_rho_to_u, interpolate_from_rho_to_v
+
+_CLOSED_AREA_KEYS = ("name", "lon", "lat")
+
+# Global attributes of a grid dataset that record what `closed_areas` did, as JSON
+# text, because a netCDF attribute cannot hold a list of mappings
+CLOSED_AREAS_ATTR = "closed_areas"
+CLOSED_AREAS_FILLED_BASINS_ATTR = "closed_areas_filled_basins"
 
 
 def add_mask(
@@ -18,13 +30,15 @@ def add_mask(
     shapefile: str | Path | None = None,
     close_narrow_channels: bool = False,
     verbose: bool = False,
+    closed_areas: Sequence[Mapping[str, Any]] | None = None,
 ) -> xr.Dataset:
     """Adds a land/water mask to the dataset at rho-points.
 
     These are the steps:
     1. Infer mask from coastlines
-    2. Close narrow channels if requested
-    3. Fill enclosed basins
+    2. Close the named areas if any
+    3. Close narrow channels if requested
+    4. Fill enclosed basins
 
     Parameters
     ----------
@@ -41,11 +55,32 @@ def add_mask(
     verbose: bool, optional
         Indicates whether to print mask generation steps with timing. Defaults to False.
 
+    closed_areas : list of dict, optional
+        Named areas whose water becomes land, as described in :class:`Grid`. The
+        default is None, which closes nothing.
+
     Returns
     -------
     xarray.Dataset
         The original dataset with an added 'mask_rho' variable, representing land/water mask.
+        With ``closed_areas``, two global attributes hold the result as JSON text:
+
+        - "closed_areas": the areas in the order given, each with its ``name``, ``lon``,
+          ``lat`` and ``cells_closed``, the number of cells it turned from water to land.
+          A cell in two areas counts for the first.
+        - "closed_areas_filled_basins": the water bodies that the closures cut off from
+          the ocean and step 4 then filled, largest first, each with its number of
+          ``cells`` and the ``lon`` and ``lat`` of one of its cells, far from its edges.
+          Water that step 4 fills without the closures too, such as lakes, is not listed.
+
+    Raises
+    ------
+    ValueError
+        If ``closed_areas`` is malformed, or if one of its areas holds no water.
+        ``ds`` is then unchanged.
     """
+    areas = _check_closed_areas(closed_areas)
+
     # Infer mask from coastlines
     if verbose:
         start_time = time.time()
@@ -80,13 +115,25 @@ def add_mask(
             land_mask = land.mask(ds["lon_rho"], ds["lat_rho"])
             mask = land_mask.isnull()
 
-    ds = _add_coastlines_metadata(ds, shapefile)
     if verbose:
         logging.info(
             f"Inferring the mask from coastlines: {time.time() - start_time:.3f} seconds"
         )
 
     mask = mask.astype(int)  # convert from bool to int
+
+    # Close the named areas
+    if areas:
+        if verbose:
+            start_time = time.time()
+        mask_without_closures = mask.copy()
+        cells_closed = _close_areas(mask.values, ds, areas)
+        if verbose:
+            logging.info(
+                f"Closing the named areas: {time.time() - start_time:.3f} seconds"
+            )
+
+    ds = _add_coastlines_metadata(ds, shapefile)
 
     # Close narrow channels if requested
     if close_narrow_channels:
@@ -105,14 +152,36 @@ def add_mask(
     # fill enclosed basins with land
     if verbose:
         start_time = time.time()
+    mask_before_fill = mask.values.copy()
     mask = _fill_enclosed_basins(mask.values)
     if verbose:
         logging.info(
             f"Filling enclosed basins with land: {time.time() - start_time:.3f} seconds"
         )
 
+    # Record what the closures did
+    ds.attrs.pop(CLOSED_AREAS_ATTR, None)
+    ds.attrs.pop(CLOSED_AREAS_FILLED_BASINS_ATTR, None)
+    if areas:
+        if close_narrow_channels:
+            _close_narrow_channels(mask_without_closures, max_iterations=10)
+        ocean_without_closures = _fill_enclosed_basins(mask_without_closures.values)
+        basins = _describe_cut_off_basins(
+            mask_before_fill > mask, ocean_without_closures > 0, ds
+        )
+        ds.attrs[CLOSED_AREAS_ATTR] = json.dumps(
+            [
+                {**area, "cells_closed": cells}
+                for area, cells in zip(areas, cells_closed, strict=True)
+            ]
+        )
+        ds.attrs[CLOSED_AREAS_FILLED_BASINS_ATTR] = json.dumps(basins)
+
     # adjust mask boundaries by copying values from adjacent cells
     mask = handle_boundaries(mask)
+    if areas:
+        # the copy can reopen a closed cell on the outermost row or column
+        mask[in_closed_areas(ds, areas)] = 0
 
     ds["mask_rho"] = xr.DataArray(mask.astype(np.int32), dims=("eta_rho", "xi_rho"))
     ds["mask_rho"].attrs = {
@@ -146,6 +215,249 @@ def _add_coastlines_metadata(
         ds.attrs["mask_shapefile"] = str(shapefile)
 
     return ds
+
+
+def _check_closed_areas(
+    closed_areas: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Check the ``closed_areas`` option and return it in plain YAML types.
+
+    Parameters
+    ----------
+    closed_areas : list of dict or None
+        The option as described in :class:`Grid`.
+
+    Returns
+    -------
+    list of dict
+        A copy with text names and float ranges; empty if there is nothing to close.
+
+    Raises
+    ------
+    ValueError
+        If the option is malformed. The message names the area.
+    """
+    if closed_areas is None:
+        return []
+    if not isinstance(closed_areas, list | tuple):
+        raise ValueError(
+            "`closed_areas` must be a list of areas, each a mapping with the keys "
+            f"{', '.join(_CLOSED_AREA_KEYS)}; got {closed_areas!r}."
+        )
+
+    areas: list[dict[str, Any]] = []
+    for i, area in enumerate(closed_areas):
+        where = f"closed_areas[{i}]"
+        if not isinstance(area, Mapping):
+            raise ValueError(
+                f"{where} must be a mapping with the keys "
+                f"{', '.join(_CLOSED_AREA_KEYS)}; got {area!r}."
+            )
+        name = area.get("name")
+        if name is not None:
+            where += f" ({name!r})"
+
+        missing = [key for key in _CLOSED_AREA_KEYS if key not in area]
+        if missing:
+            raise ValueError(f"{where} lacks {', '.join(missing)}.")
+        extra = [str(key) for key in area if key not in _CLOSED_AREA_KEYS]
+        if extra:
+            raise ValueError(
+                f"{where} has unknown keys: {', '.join(extra)}. The keys are "
+                f"{', '.join(_CLOSED_AREA_KEYS)}."
+            )
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{where}: `name` must be non-empty text.")
+        if name in (other["name"] for other in areas):
+            raise ValueError(f"{where}: another area has the same name.")
+
+        south, north = _check_range(area["lat"], -90.0, 90.0, f"{where}: `lat`")
+        if south >= north:
+            raise ValueError(
+                f"{where}: `lat` must run from south to north; got [{south}, {north}]."
+            )
+
+        west, east = _check_range(area["lon"], -180.0, 360.0, f"{where}: `lon`")
+        width = _eastward_width(west, east)
+        if not 0 < width <= 360 or (west > east and width > 180):
+            raise ValueError(
+                f"{where}: `lon` must run from west to east; got [{west}, {east}]. The "
+                "first value may be the larger one only where the area crosses the "
+                "dateline or the prime meridian, as in [170, -170] or [350, 10], and "
+                "then the area is at most 180 degrees wide."
+            )
+
+        areas.append({"name": name, "lon": [west, east], "lat": [south, north]})
+
+    return areas
+
+
+def _check_range(
+    value: Any, lower: float, upper: float, where: str
+) -> tuple[float, float]:
+    """Return the two finite numbers of a range as floats, or raise a ValueError."""
+    if (
+        not isinstance(value, list | tuple)
+        or len(value) != 2
+        or not all(isinstance(v, Real) and not isinstance(v, bool) for v in value)
+    ):
+        raise ValueError(f"{where} must be a list of two numbers; got {value!r}.")
+    first, last = (float(v) for v in value)
+    if not all(math.isfinite(v) and lower <= v <= upper for v in (first, last)):
+        raise ValueError(
+            f"{where} must lie within [{lower:g}, {upper:g}]; got [{first}, {last}]."
+        )
+    return first, last
+
+
+def _eastward_width(west: float, east: float) -> float:
+    """Return the degrees of longitude from ``west`` eastward to ``east``.
+
+    Values in increasing order are taken as written, so [-180, 180] is the full circle.
+    """
+    return east - west if east > west else (east - west) % 360
+
+
+def in_closed_areas(
+    ds: xr.Dataset, closed_areas: Sequence[Mapping[str, Any]]
+) -> np.ndarray:
+    """Return where the rho-points of a grid lie inside any of the closed areas.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Grid dataset with ``lon_rho`` and ``lat_rho``, in any longitude convention.
+    closed_areas : list of dict
+        Checked areas, as :func:`get_closed_areas` returns them.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean array with the shape of ``lon_rho``. The edges of an area belong to it.
+    """
+    lon, lat = ds["lon_rho"].values, ds["lat_rho"].values
+    inside = np.zeros(lon.shape, dtype=bool)
+    for area in closed_areas:
+        west, east = area["lon"]
+        south, north = area["lat"]
+        # Rounding to 1e-9 degrees (0.1 mm) keeps a point on the edge of the area inside
+        # it whichever longitude convention the area and the grid use
+        offset = np.round((lon - west) % 360, 9) % 360
+        width = np.round(_eastward_width(west, east), 9)
+        inside |= (offset <= width) & (lat >= south) & (lat <= north)
+    return inside
+
+
+def get_closed_areas(ds: xr.Dataset) -> list[dict[str, Any]] | None:
+    """Return the ``closed_areas`` option that a grid dataset was made with.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Grid dataset, as :func:`add_mask` returns it or as read from a grid file.
+
+    Returns
+    -------
+    list of dict or None
+        The areas in plain YAML types, or None if none were closed.
+    """
+    record = json.loads(ds.attrs.get(CLOSED_AREAS_ATTR, "[]"))
+    return [{key: area[key] for key in _CLOSED_AREA_KEYS} for area in record] or None
+
+
+def _close_areas(
+    mask: np.ndarray, ds: xr.Dataset, areas: list[dict[str, Any]]
+) -> list[int]:
+    """Turn the water in the named areas to land, in place.
+
+    Parameters
+    ----------
+    mask : np.ndarray
+        The mask inferred from the coastlines (1 = water, 0 = land).
+    ds : xarray.Dataset
+        Grid dataset with ``lon_rho`` and ``lat_rho``.
+    areas : list of dict
+        Checked areas.
+
+    Returns
+    -------
+    list of int
+        The number of cells each area closed. A cell in two areas counts for the first,
+        so the numbers add up to the number of cells closed, and an area inside an
+        earlier one closes 0.
+
+    Raises
+    ------
+    ValueError
+        If the coastlines leave no water in an area, whether or not it overlaps
+        another. The mask is then unchanged.
+    """
+    wet = mask > 0
+    closed = np.zeros(mask.shape, dtype=bool)
+    cells_closed = []
+    without_water = []
+    for area in areas:
+        inside = in_closed_areas(ds, [area])
+        if not (inside & wet).any():
+            without_water.append(
+                f"{area['name']!r} (lon {area['lon']}, lat {area['lat']}): "
+                + (
+                    f"its {inside.sum()} grid points are all land"
+                    if inside.any()
+                    else "no grid point lies in it"
+                )
+            )
+        cells_closed.append(int((inside & wet & ~closed).sum()))
+        closed |= inside
+
+    if without_water:
+        raise ValueError(
+            "These `closed_areas` hold no water to close: "
+            f"{'; '.join(without_water)}. Correct or remove them."
+        )
+
+    mask[closed] = 0
+    return cells_closed
+
+
+def _describe_cut_off_basins(
+    filled: np.ndarray, ocean_without_closures: np.ndarray, ds: xr.Dataset
+) -> list[dict[str, Any]]:
+    """Describe the filled water bodies that are ocean if no area is closed.
+
+    Parameters
+    ----------
+    filled : np.ndarray
+        Boolean array of the cells that filling the enclosed basins turned to land.
+    ocean_without_closures : np.ndarray
+        Boolean array of the ocean in the mask made without the closures.
+    ds : xarray.Dataset
+        Grid dataset with ``lon_rho`` and ``lat_rho``.
+
+    Returns
+    -------
+    list of dict
+        For each body, largest first: ``cells``, and ``lon`` and ``lat`` of its cell
+        farthest from its edges.
+    """
+    bodies, _ = label(filled)
+    cut_off = np.unique(bodies[filled & ocean_without_closures])
+    if cut_off.size == 0:
+        return []
+    cells = np.bincount(bodies.ravel())[cut_off]
+    # the padding makes the edges of the grid count as edges of the body
+    distance = distance_transform_edt(np.pad(filled, 1))[1:-1, 1:-1]
+    centers = maximum_position(distance, bodies, cut_off)
+    lon, lat = ds["lon_rho"].values, ds["lat_rho"].values
+    return [
+        {
+            "cells": int(cells[i]),
+            "lon": round(float(lon[centers[i]]), 5),
+            "lat": round(float(lat[centers[i]]), 5),
+        }
+        for i in np.argsort(-cells, kind="stable")
+    ]
 
 
 def _fill_enclosed_basins(mask: np.ndarray) -> np.ndarray:

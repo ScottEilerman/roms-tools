@@ -29,12 +29,18 @@ The mask parameters are as follows:
 | Parameter            | Description                                           | Unit |
 |----------------------|-------------------------------------------------------|------|
 | `mask_shapefile`   | Source for the coastline shapefile used to define land regions | - |
+| `closed_areas`   | Named longitude-latitude boxes whose water becomes land | Degrees |
+| `close_narrow_channels`   | Whether to close channels that are one grid cell wide | - |
 
-The mask is generated via the following two steps:
+The mask is generated via the following steps:
 
 1. **Mask Definition**: The mask is derived by comparing the grid’s latitude and longitude coordinates with the coastline geometry provided in `mask_shapefile`. If no shapefile is specified, `ROMS-Tools` defaults to the [Natural Earth](https://www.naturalearthdata.com/) 10m coastline dataset. This operation is carried out using the [regionmask](https://regionmask.readthedocs.io/en/stable/) package.
 
-2. **Filling Enclosed Basins**: The mask is modified by filling enclosed basins with land.
+2. **Closing Named Areas** (optional): All water cells whose center lies in one of the `closed_areas` become land.
+
+3. **Closing Narrow Channels** (optional): With `close_narrow_channels`, water channels that are one grid cell wide become land.
+
+4. **Filling Enclosed Basins**: The mask is modified by filling enclosed basins with land. Only the largest water body remains, so closing a strait in step 2 also removes the sea behind it.
 
 ## Topography
 

@@ -4,15 +4,17 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
+import geopandas as gpd
 import netCDF4
 import numpy as np
 import pytest
 import xarray as xr
+from shapely.geometry import box
 
 from conftest import calculate_file_hash
 from roms_tools import Grid
 from roms_tools.plot import plot_nesting
-from roms_tools.setup.mask import add_velocity_masks
+from roms_tools.setup.mask import add_velocity_masks, in_closed_areas
 from roms_tools.setup.nesting import (
     _check_child_outside_parent,
     _interpolate_parent,
@@ -749,6 +751,91 @@ class TestModifyChid:
         ) == modified_ds.h.isel(eta_rho=eta_center, xi_rho=xi_center), (
             "Topography at the grid center was modified."
         )
+
+
+class TestClosedAreasOfChild:
+    """The child's southern edge crosses a strait at lon -19.5 to -19.1, between an
+    ocean to the west and a smaller sea to the east. The child closes the strait along a
+    line one cell wide. Near its open edges, its mask is blended toward the parent's.
+    """
+
+    strait = {"name": "Strait", "lon": [-19.5, -19.45], "lat": [-3, -2]}  # noqa: RUF012
+
+    @pytest.fixture()
+    def grids(self, tmp_path):
+        """A parent grid with the strait open, and the arguments of the child grid."""
+        coast = tmp_path / "coast.shp"
+        wall = box(-19.5, -2.2, -19.1, 4)
+        gpd.GeoDataFrame(geometry=[wall], crs="EPSG:4326").to_file(coast)
+        kwargs = {"center_lat": 0, "N": 3, "mask_shapefile": str(coast)}
+        parent = Grid(
+            nx=40, ny=40, size_x=900, size_y=900, center_lon=-20, rot=0, **kwargs
+        )
+        child_kwargs = {
+            "nx": 100,
+            "ny": 100,
+            "size_x": 550,
+            "size_y": 550,
+            "center_lon": -20,
+            **kwargs,
+        }
+        return parent, child_kwargs
+
+    @staticmethod
+    def _n_wet_east_of(lon, ds):
+        ds = wrap_longitudes(ds, straddle=True)
+        return int(ds.mask_rho.where(ds.lon_rho > lon, 0).sum())
+
+    def test_parent_does_not_reopen_them(self, grids):
+        parent, child_kwargs = grids
+        child = Grid(**child_kwargs, closed_areas=[self.strait])
+        assert child.ds.mask_rho[0].any(), "the southern edge must be open"
+        assert self._n_wet_east_of(-19.5, child.ds) == 0
+
+        # the premise: the blend alone reopens the line and some water behind it
+        blended = modify_child_mask(
+            *_prepare_grid_datasets(parent, child),
+            check_and_set_boundaries(None, child.ds.mask_rho),
+        )
+        line = in_closed_areas(blended, [self.strait])
+        assert (blended.mask_rho.values[line] == 1).any()
+        assert self._n_wet_east_of(-19.45, blended) > 0
+
+        aligned = align_grids(parent, child)
+
+        assert aligned.ds.mask_rho[0].any()
+        assert self._n_wet_east_of(-19.5, aligned.ds) == 0
+        assert aligned.closed_areas == [self.strait]
+
+    def test_roundtrip_yaml(self, grids, tmp_path):
+        parent, child_kwargs = grids
+        child = align_grids(parent, Grid(**child_kwargs, closed_areas=[self.strait]))
+
+        child.to_yaml(tmp_path / "child.yaml")
+        from_yaml = Grid.from_yaml(tmp_path / "child.yaml")
+
+        xr.testing.assert_identical(from_yaml.ds, child.ds)
+        assert from_yaml.closed_areas == child.closed_areas
+
+    def test_areas_of_the_parent_do_not_apply(self, grids):
+        """They are kept in the child's YAML, for the parent only."""
+        _, child_kwargs = grids
+        parent = Grid(
+            nx=40,
+            ny=40,
+            size_x=900,
+            size_y=900,
+            center_lon=-20,
+            center_lat=0,
+            N=3,
+            mask_shapefile=child_kwargs["mask_shapefile"],
+            closed_areas=[{**self.strait, "lat": [-5, -2]}],
+        )
+        child = align_grids(parent, Grid(**child_kwargs))
+
+        assert child.closed_areas is None
+        assert child.parent_info["closed_areas"] == parent.closed_areas
+        assert self._n_wet_east_of(-19.45, child.ds) > 100
 
 
 class TestNesting:
