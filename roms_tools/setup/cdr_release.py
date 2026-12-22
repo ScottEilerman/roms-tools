@@ -243,9 +243,13 @@ class Release(BaseModel):
     depth : float
         Depth of the release in meters. Must be non-negative.
     hsc : float
-        Horizontal scale (standard deviation) of the release in meters. Must be non-negative.
+        Horizontal scale of the release in meters: the e-folding radius of its
+        Gaussian weight ``exp(-(distance / hsc)**2)``. This is sqrt(2) times the
+        standard deviation in one direction. Must be non-negative.
     vsc : float
-        Vertical scale (standard deviation) of the release in meters. Must be non-negative.
+        Vertical scale of the release in meters: the e-folding distance of its
+        Gaussian weight ``exp(-(distance / vsc)**2)``. This is sqrt(2) times the
+        standard deviation. Must be non-negative.
     times : list of datetime
         Time points of the release events. Must be strictly increasing and within the simulation window.
     time_interpolation : bool, optional
@@ -277,9 +281,9 @@ class Release(BaseModel):
     depth: NonNegativeFloat
     """Depth of the release in meters."""
     hsc: NonNegativeFloat = 0.0
-    """Horizontal scale (standard deviation) of the release in meters."""
+    """Horizontal scale (e-folding radius) of the release in meters."""
     vsc: NonNegativeFloat = 0.0
-    """Vertical scale (standard deviation) of the release in meters."""
+    """Vertical scale (e-folding distance) of the release in meters."""
     times: list[datetime]
     """Time points of the release events."""
     time_interpolation: bool = False
@@ -384,9 +388,13 @@ class VolumeRelease(Release):
     depth : float
         Depth of the release in meters. Must be non-negative.
     hsc : float
-        Horizontal scale (standard deviation) of the release in meters. Must be non-negative. Defaults to 0.0.
+        Horizontal scale of the release in meters: the e-folding radius of its
+        Gaussian weight ``exp(-(distance / hsc)**2)``. This is sqrt(2) times the
+        standard deviation in one direction. Must be non-negative. Defaults to 0.0.
     vsc : float
-        Vertical scale (standard deviation) of the release in meters. Must be non-negative. Defaults to 0.0.
+        Vertical scale of the release in meters: the e-folding distance of its
+        Gaussian weight ``exp(-(distance / vsc)**2)``. This is sqrt(2) times the
+        standard deviation. Must be non-negative. Defaults to 0.0.
     times : list of datetime.datetime, optional
         Explicit time points for volume fluxes and tracer concentrations. Defaults to [self.start_time, self.end_time] if None.
 
@@ -638,9 +646,13 @@ class TracerPerturbation(Release):
     depth : float
         Depth of the release in meters. Must be non-negative.
     hsc : float
-        Horizontal scale (standard deviation) of the release in meters. Must be non-negative. Defaults to 0.0.
+        Horizontal scale of the release in meters: the e-folding radius of its
+        Gaussian weight ``exp(-(distance / hsc)**2)``. This is sqrt(2) times the
+        standard deviation in one direction. Must be non-negative. Defaults to 0.0.
     vsc : float
-        Vertical scale (standard deviation) of the release in meters. Must be non-negative. Defaults to 0.0.
+        Vertical scale of the release in meters: the e-folding distance of its
+        Gaussian weight ``exp(-(distance / vsc)**2)``. This is sqrt(2) times the
+        standard deviation. Must be non-negative. Defaults to 0.0.
     times : list of datetime.datetime, optional
         Explicit time points for volume fluxes and tracer concentrations. Defaults to [self.start_time, self.end_time] if None.
 
