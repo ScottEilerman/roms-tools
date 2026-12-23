@@ -1,4 +1,5 @@
 import logging
+import math
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field, fields
@@ -46,7 +47,15 @@ from roms_tools.setup.bgc_model import (
     bgc_model_to_name,
     validate_bgc_model,
 )
+from roms_tools.setup.shared_cells import (
+    SharedEntry,
+    SpreadCell,
+    mix_by_discharge,
+    spread_cells_record,
+    spread_river_cells_table,
+)
 from roms_tools.setup.station_adjustments import (
+    CARBON_TRACERS,
     STATION_DIM,
     adjusted_stations_table,
     check_station_adjustments,
@@ -63,6 +72,7 @@ from roms_tools.setup.utils import (
     get_target_coords,
     get_variable_metadata,
     interpolate_dynamic_bgc_by_calendar_year,
+    is_finite_number,
     serialize_paths,
     set_myroms_time,
     substitute_nans_by_fillvalue,
@@ -669,9 +679,43 @@ class RiverForcing:
         and no connectivity check, so a cell far away, across a narrow peninsula
         or on an island can be picked. Several of the cells can also face the
         same ocean cell. Look at the result with ``plot_locations``. A cell used
-        by another river is skipped. Rivers in ``spread_cells`` are placed last, in
-        order of name, so a river that shares its own cell with an unspread river,
-        or with a spread river that comes first, does not get that cell.
+        by another river is skipped, unless ``spread_shares_below`` allows to share
+        it: in a dataset with many small stations, such as GloFAS, nearly every cell
+        of a delta can be in use, and the river then ends up far from its mouth.
+        Rivers in ``spread_cells`` are placed last, in order of name, so a river that
+        shares its own cell with an unspread river, or with a spread river that comes
+        first, does not get that cell.
+    spread_shares_below : float, optional
+        Lets the rivers in ``spread_cells`` share cells with small rivers. A cell is
+        free for them if its other rivers together bring less than this mean
+        discharge, in m3/s, into it. Defaults to ``None``, which shares no cell and
+        changes nothing. Needs ``spread_cells``. A cell of another river in
+        ``spread_cells`` is never shared, whatever its size.
+
+        Example:
+            spread_cells = {'Lagarfljot': 4}, spread_shares_below = 50.0
+
+        What counts is the long-term mean discharge that the dataset gives for each
+        river (``vol_stn``, times the ratio of mouth to station), after any
+        ``discharge_factor`` of ``station_adjustments``, so that the cells do not
+        depend on ``start_time`` and ``end_time``. A river for which it is missing
+        keeps its cells to itself, and a dataset that gives something else, such as a
+        drainage area, raises an error if its units say so.
+
+        A shared cell becomes one ``overlap_*`` river with the summed discharge. Its
+        tracers are the mean over its rivers, weighted by discharge, of the values
+        that each of them has without the sharing, including those of
+        ``station_adjustments`` and ``surface_forcing_source``. A river does not count
+        for a tracer that the BGC source does not give for it; only if no river in the
+        cell has a value, the fill value is used. (In a cell that rivers share without
+        this option, a value missing in one of them counts as zero.) In records
+        without discharge the rivers are weighted by the share of their discharge that
+        they put there. A small river that is zero for ``min_discharge_m3s`` stays
+        zero, and does not count for the tracers.
+
+        The forcing file lists every cell of the spread rivers, with its distance from
+        the position of the river in the dataset and the small rivers in it, in
+        variables named ``spread_*``; see :meth:`spread_river_cells`.
     station_adjustments : list[dict], optional
         Corrections to the river stations near given positions, for rivers whose
         discharge or carbon in the source is known to be wrong. Defaults to ``None``,
@@ -734,6 +778,7 @@ class RiverForcing:
         discharge, also when one of them is in ``spread_cells``. If all but one of
         them are, that one counts with its discharge into all of its cells, except
         those it shares with another river that is not in ``spread_cells``.
+        ``spread_shares_below`` changes nothing in this.
     convention : {"ucla", "myroms"}, optional
         ROMS version the river forcing is written for. ``"myroms"`` writes the point
         sources read by myroms (https://www.myroms.org), following ``frc_rivers.cdl``;
@@ -806,6 +851,9 @@ class RiverForcing:
     """River names mapped to the number of coastal land cells near the river's
     cell in ``indices`` to spread its discharge over, with equal flux through
     every wet face. ``None`` spreads no river."""
+    spread_shares_below: float | None = None
+    """Mean discharge (m3/s) below which the rivers of a cell do not keep a river in
+    ``spread_cells`` out of it. ``None`` shares no cell."""
     station_adjustments: list[dict[str, Any]] | None = None
     """Corrections to the discharge, or the alkalinity and DIC, of the river stations
     near given positions. ``None`` adjusts nothing."""
@@ -849,7 +897,7 @@ class RiverForcing:
 
         Resolves river locations (auto-discovered or user-provided), builds
         volume/tracer forcing, resolves overlapping grid cells, orders rivers
-        largest first by ``vol_stn`` (see ``_static_sort_keys``), and reassigns
+        largest first by ``vol_stn`` (see ``_sort_rivers``), and reassigns
         sequential 1-based ``nriver`` IDs in that order. The reassignment step
         guarantees that the auto-discovery path (``indices=None``) and the YAML
         round-trip path (``indices`` provided) produce the same ``river_index``
@@ -907,41 +955,46 @@ class RiverForcing:
 
         # fail before building the forcing if `spread_cells` or `station_adjustments`
         # cannot be applied
-        self._placement()
         adjusted = self._find_adjusted_stations(data)
+        self._shareable_cells = self._find_shareable_cells(data, adjusted)
+        # the `overlap_*` river of each cell that a river in `spread_cells` shares, once
+        # they are mixed
+        self._shared_cells: dict[tuple[int, int], str] = {}
+        self._placement()
+        size = data.static_river_size()
         ds = self._create_river_forcing(data, adjusted)
         if adjusted is not None:
             ds, adjusted = self._record_discharge(ds, adjusted)
-            station_volume = ds["river_volume"]
+        station_volume = ds["river_volume"]
         ds = self._handle_overlapping_rivers(ds)
-        # Largest rivers first, by a time-independent size, so the order and
-        # river IDs do not depend on the requested time window.
         volume_means = ds["river_volume"].mean(dim="river_time")
-        names = [str(n) for n in ds.river_name.values]
-        sort_keys = self._static_sort_keys(names, data.static_river_size())
-        sorted_nriver = sorted(
-            range(len(names)), key=lambda i: (-sort_keys[i], names[i])
-        )
-        sorted_names = [names[i] for i in sorted_nriver]
-        self.indices = {
-            name: self.indices[name] for name in sorted_names if name in self.indices
-        }
-        ds = ds.isel(nriver=sorted_nriver)
-        # Reassign sequential 1-based IDs in final sorted order
-        ds = self._reindex_nriver(ds)
+        ds, sorted_nriver = self._sort_rivers(ds, size)
 
         # Per-river means are unchanged by the nriver reorder -- reuse them
         # instead of recomputing the reduction over river_time.
         mean_discharge = volume_means.values[sorted_nriver]
         ds = self._zero_rivers_below_min_discharge(ds, data, mean_discharge)
 
+        supplied = None
         if self.include_bgc and self.bgc_source is not None:
-            ds = self._apply_bgc_tracers(ds)
-            if adjusted is not None:
-                ds = self._apply_adjusted_carbon(ds, adjusted, station_volume)
+            ds, supplied = self._apply_bgc_tracers(ds)
+        # A river in `spread_cells` is an entry of its own up to here, also in a cell
+        # that it shares, so that nothing above and below depends on the sharing.
+        shares = self.spread_shares_below is not None
+        if shares:
+            spread_cells = self._cells_of_spread_rivers()
+            own_tracers = self._own_tracers(ds, spread_cells, supplied)
+        if supplied is not None and adjusted is not None:
+            ds = self._apply_adjusted_carbon(ds, adjusted, station_volume)
 
         if self.surface_forcing_source is not None:
             ds = self._apply_river_temperature(ds)
+
+        if shares:
+            ds, spread_record = self._share_cells(
+                ds, spread_cells, own_tracers, station_volume, adjusted, data
+            )
+            ds, _ = self._sort_rivers(ds, size)
 
         ds = self._write_indices_into_dataset(ds)
         self._validate(ds)
@@ -954,6 +1007,8 @@ class RiverForcing:
 
         if adjusted is not None:
             ds = ds.assign(adjusted.data_vars)
+        if shares:
+            ds = ds.assign(spread_record.data_vars)
 
         ds.attrs["model_reference_date"] = str(self.model_reference_date)
 
@@ -991,6 +1046,7 @@ class RiverForcing:
             )
         self._validate_indices()
         self._validate_spread_cells()
+        self._validate_spread_shares_below()
         self.station_adjustments = check_station_adjustments(
             self.station_adjustments,
             self.bgc_model.TRACER_NAMES if self.include_bgc else (),
@@ -1159,6 +1215,23 @@ class RiverForcing:
                     f"`spread_cells` for river `{river_name}` must be an int of "
                     f"at least 1, but got {n!r}."
                 )
+
+    def _validate_spread_shares_below(self) -> None:
+        """Validate ``spread_shares_below``, if given, and make it a plain float."""
+        limit = self.spread_shares_below
+        if limit is None:
+            return
+        if not is_finite_number(limit) or limit <= 0:
+            raise ValueError(
+                "`spread_shares_below` must be a positive, finite number of m3/s; got "
+                f"{limit!r}."
+            )
+        if not self.spread_cells:
+            raise ValueError(
+                "`spread_shares_below` only applies to the rivers in `spread_cells`, "
+                "which names none."
+            )
+        self.spread_shares_below = float(limit)
 
     def _get_data(self) -> RiverDataset:
         """Instantiate the discharge dataset for the configured ``source``.
@@ -1525,8 +1598,17 @@ class RiverForcing:
         self._set_river_tracer_values(ds, "temp", river_temp.astype(np.float32))
         return ds
 
-    def _apply_bgc_tracers(self, ds: xr.Dataset) -> xr.Dataset:
-        """Apply BGC tracer concentrations from the primary source, with fill."""
+    def _apply_bgc_tracers(
+        self, ds: xr.Dataset
+    ) -> tuple[xr.Dataset, dict[str, xr.DataArray]]:
+        """Apply BGC tracer concentrations from the primary source, with fill.
+
+        Returns
+        -------
+        tuple[xr.Dataset, dict[str, xr.DataArray]]
+            ``ds`` with its tracers, and the concentrations of the primary source alone,
+            by tracer, with NaN where it has none and the fill stands in ``ds``.
+        """
         bgc_source = self.bgc_source
         if not isinstance(bgc_source, BgcSourceModel):
             raise RuntimeError("bgc_source must be a validated BgcSource model.")
@@ -1568,7 +1650,7 @@ class RiverForcing:
             .astype(np.float32)
             .transpose("river_time", "ntracers", "nriver")
         )
-        return ds
+        return ds, dynamic
 
     def _extract_attached_concentrations(
         self, ds: xr.Dataset, bgc_data: RiverBGCDataset
@@ -1682,6 +1764,310 @@ class RiverForcing:
         }
 
         return river_indices
+
+    def _find_shareable_cells(
+        self, data: RiverDataset, adjusted: xr.Dataset | None
+    ) -> frozenset[tuple[int, int]]:
+        """Find the cells that a river in ``spread_cells`` may share.
+
+        These are the cells whose other rivers together bring less than
+        ``spread_shares_below``. That is judged by the time-independent discharge of the
+        dataset times any ``discharge_factor``, so that it does not depend on the
+        requested time window. A river without such a value keeps its cells to itself.
+        """
+        if self.spread_shares_below is None:
+            return frozenset()
+        assert self.indices is not None and self.spread_cells is not None
+
+        discharge = data.long_term_discharge()
+        if adjusted is not None:
+            for station, factor in zip(
+                adjusted["adjusted_station"].values,
+                adjusted["adjusted_discharge_factor"].values,
+            ):
+                discharge[str(station)] *= float(factor)
+
+        into_cell: dict[tuple[int, int], list[float]] = defaultdict(list)
+        for name, cells in self.indices.items():
+            if name not in self.spread_cells:
+                for cell in cells:
+                    into_cell[cell].append(discharge[name] / len(cells))
+        # fsum, since the order of the rivers differs between a new forcing and one from
+        # YAML; a missing value makes the comparison false
+        return frozenset(
+            cell
+            for cell, parts in into_cell.items()
+            if math.fsum(parts) < self.spread_shares_below
+        )
+
+    def _cells_of_spread_rivers(self) -> list[SpreadCell]:
+        """List the cells of the rivers in ``spread_cells``, in order of river name and
+        then of distance from its own cell, with the small rivers they are shared with.
+
+        Those are in order of name, too. Must run before :meth:`_share_cells`.
+        """
+        assert self.spread_cells is not None
+        src_fraction = self._source_volume_fraction()
+        holders = {
+            cell: name
+            for name, cells in src_fraction.items()
+            if name not in self.spread_cells
+            for cell in cells
+        }
+        placement = self._placement()
+        spread_cells = []
+        for river in sorted(self.spread_cells):
+            for cell, share in placement[river].items():
+                entry = holders.get(cell)
+                small_rivers = {} if entry is None else src_fraction[entry][cell]
+                spread_cells.append(
+                    SpreadCell(
+                        river, cell, share, entry, dict(sorted(small_rivers.items()))
+                    )
+                )
+        return spread_cells
+
+    def _own_tracers(
+        self,
+        ds: xr.Dataset,
+        spread_cells: list[SpreadCell],
+        supplied: dict[str, xr.DataArray] | None,
+    ) -> dict[tuple[str, str], np.ndarray]:
+        """Tracers of each river that shares a cell with a spread river, as they are
+        before any mixing.
+
+        Must run before ``station_adjustments`` changes the merged rivers.
+
+        Parameters
+        ----------
+        ds : xr.Dataset
+            The river forcing, in which the spread rivers are still entries of their own.
+        spread_cells : list[SpreadCell]
+            The cells of the spread rivers.
+        supplied : dict[str, xr.DataArray] or None
+            What the BGC source supplies, as returned by :meth:`_apply_bgc_tracers`;
+            ``None`` without BGC.
+
+        Returns
+        -------
+        dict[tuple[str, str], np.ndarray]
+            Tracers ``(river_time, ntracers)`` by river and the entry that holds it, with
+            NaN where the BGC source has no value.
+        """
+        # A source with values for each station has those of the river itself. Any other
+        # source was sampled at the entry, and has one value for all rivers in it.
+        per_station = (
+            supplied is not None and self._get_bgc_dataset().precomputed_concentrations
+        )
+        entry_of: dict[tuple[str, str], str] = {}
+        for spread_cell in spread_cells:
+            if spread_cell.entry is not None:
+                entry_of[spread_cell.river, spread_cell.river] = spread_cell.river
+                for name in spread_cell.small_rivers:
+                    entry_of[name, spread_cell.entry] = (
+                        name if per_station else spread_cell.entry
+                    )
+        names = ds["river_name"].values.tolist()
+        rows = [names.index(name) for name in entry_of.values()]
+
+        tracers = (
+            ds["river_tracer"]
+            .isel(nriver=rows)
+            .transpose("nriver", "river_time", "ntracers")
+            .values.astype(np.float64)
+        )
+        # any other tracer is the same constant in all rivers
+        for i, tracer_name in enumerate(ds["tracer_name"].values):
+            if supplied is not None and tracer_name in supplied:
+                values = supplied[tracer_name].isel(nriver=rows)
+                tracers[:, :, i] = values.transpose("nriver", "river_time").values
+        return dict(zip(entry_of, tracers))
+
+    def _share_cells(
+        self,
+        ds: xr.Dataset,
+        spread_cells: list[SpreadCell],
+        own_tracers: dict[tuple[str, str], np.ndarray],
+        station_volume: xr.DataArray,
+        adjusted: xr.Dataset | None,
+        data: RiverDataset,
+    ) -> tuple[xr.Dataset, xr.Dataset]:
+        """Mix the rivers in ``spread_cells`` with the small rivers in their cells.
+
+        Each shared cell becomes an ``overlap_*`` river of its own, with the summed
+        discharge and the tracers of :func:`mix_by_discharge`. The entries that held the
+        water before give it up; no other entry changes. A small river that is zero for
+        the minimum discharge stays so.
+
+        Parameters
+        ----------
+        ds : xr.Dataset
+            The finished river forcing, but for its grid cells, in which the spread
+            rivers are entries of their own.
+        spread_cells : list[SpreadCell]
+            The cells of the spread rivers.
+        own_tracers : dict[tuple[str, str], np.ndarray]
+            Tracers of the rivers in the shared cells, from :meth:`_own_tracers`.
+        station_volume : xr.DataArray
+            Discharge of each river of the source before any were merged.
+        adjusted : xr.Dataset or None
+            The record of the stations that ``station_adjustments`` adjusts.
+        data : RiverDataset
+            The source, for the positions of the spread rivers.
+
+        Returns
+        -------
+        tuple[xr.Dataset, xr.Dataset]
+            The river forcing, not yet sorted, and the record of all cells of the spread
+            rivers.
+        """
+        row = {str(name): i for i, name in enumerate(ds["river_name"].values)}
+        stations = [str(name) for name in station_volume["river_name"].values]
+
+        def discharge_of(volume: xr.DataArray, i: int) -> np.ndarray:
+            return np.nan_to_num(volume.isel(nriver=i).values.astype(np.float64))
+
+        # What was written after `own_tracers` was taken: the given alkalinity and DIC of
+        # a station, and the air temperature at an entry
+        given: set[str] = set()
+        carbon: list[int] = []
+        if adjusted is not None and self.include_bgc:
+            has_carbon = np.isfinite(adjusted["adjusted_alk"].values[:, 0])
+            given = {str(n) for n in adjusted["adjusted_station"].values[has_carbon]}
+            carbon = [_tracer_index(ds.tracer_name.values, n) for n in CARBON_TRACERS]
+        temp: list[int] = []
+        if self.surface_forcing_source is not None:
+            temp = [_tracer_index(ds.tracer_name.values, "temp")]
+        # read at once, since `river_tracer` can be lazy
+        rewritten = set()
+        for spread_cell in spread_cells:
+            if spread_cell.entry is not None:
+                members = {spread_cell.river, *spread_cell.small_rivers}
+                rewritten |= members & given
+                if temp:
+                    rewritten |= {spread_cell.river, spread_cell.entry}
+        final_rows = sorted(rewritten)
+        final = dict(
+            zip(
+                final_rows,
+                ds["river_tracer"]
+                .isel(nriver=[row[name] for name in final_rows])
+                .transpose("nriver", "river_time", "ntracers")
+                .values,
+            )
+        )
+
+        mixed = []
+        flows = []
+        for spread_cell in spread_cells:
+            river, cell, share, entry, small_rivers = spread_cell
+            discharge = {river: share * discharge_of(ds["river_volume"], row[river])}
+            if entry is not None:
+                has_water = discharge_of(ds["river_volume"], row[entry]).any()
+                for name, fraction in small_rivers.items():
+                    volume = discharge_of(station_volume, stations.index(name))
+                    discharge[name] = has_water * fraction * volume
+                shares = {river: share, **small_rivers}
+                tracers = []
+                for name in shares:
+                    holder = river if name == river else entry
+                    values = own_tracers[name, holder].copy()
+                    if name in given:
+                        values[:, carbon] = final[name][:, carbon]
+                    if temp:
+                        values[:, temp] = final[holder][:, temp]
+                    tracers.append(values)
+                flow = np.stack([discharge[name] for name in shares])
+                mixture = mix_by_discharge(
+                    np.stack(tracers), flow, np.array(list(shares.values()))
+                )
+                mixed.append(SharedEntry(list(shares), cell, flow.sum(axis=0), mixture))
+            means = {name: float(flow.mean()) for name, flow in discharge.items()}
+            flows.append((spread_cell, means.pop(river), means))
+
+        source = data.ds
+        positions = dict(
+            zip(
+                source[data.var_names["name"]].values.astype(str).tolist(),
+                zip(
+                    source[data.var_names["longitude"]].values.tolist(),
+                    source[data.var_names["latitude"]].values.tolist(),
+                ),
+            )
+        )
+        record = spread_cells_record(
+            flows, self.grid.ds.lon_rho.values, self.grid.ds.lat_rho.values, positions
+        )
+        return self._add_shared_entries(ds, spread_cells, mixed), record
+
+    def _add_shared_entries(
+        self,
+        ds: xr.Dataset,
+        spread_cells: list[SpreadCell],
+        mixed: list[SharedEntry],
+    ) -> xr.Dataset:
+        """Add the entries of the shared cells to the river forcing and to
+        ``self.indices``, and take their water from the entries that held it before.
+        """
+        assert self.indices is not None
+        names = [str(name) for name in ds["river_name"].values]
+        donors = {c.river for c in spread_cells}
+        donors |= {c.entry for c in spread_cells if c.entry is not None}
+        # an `overlap_*` river has one cell, which goes to the new entry as a whole
+        gone = {name for name in donors if name.startswith(OVERLAP_RIVER_PREFIX)}
+        staying = [name for name in names if name not in gone]
+
+        def placed() -> dict[str, float]:
+            """Sum of the shares that each river has in cells of its own."""
+            return {
+                name: sum(sum(shares.values()) for shares in cells.values())
+                for name, cells in self._source_volume_fraction().items()
+            }
+
+        before = placed()
+        for name in gone:
+            del self.indices[name]
+        # after all others, whose names do not change, and in a fixed order
+        mixed = sorted(mixed, key=lambda entry: (entry.members, entry.cell))
+        used_names = set(staying)
+        new_names = [self._new_overlap_name(e.members, used_names) for e in mixed]
+        for name, entry in zip(new_names, mixed):
+            self.indices[name] = [entry.cell]
+            self._shared_cells[entry.cell] = name
+        after = placed()
+
+        # the new entries start as copies of the first one
+        rows = [names.index(name) for name in staying] + [0] * len(mixed)
+        attrs = ds["river_name"].attrs
+        ds = ds.isel(nriver=rows).compute()
+        ds = ds.assign_coords(
+            river_name=("nriver", np.array(staying + new_names), attrs)
+        )
+        for name in donors - gone:
+            ds["river_volume"][{"nriver": staying.index(name)}] *= (
+                after[name] / before[name]
+            )
+        # where no river in the cell has a value
+        fill = self._get_fill_defaults() if self.include_bgc else {}
+        default = [fill.get(str(name), np.nan) for name in ds["tracer_name"].values]
+        for i, entry in enumerate(mixed, start=len(staying)):
+            ds["river_volume"][{"nriver": i}] = entry.discharge
+            ds["river_tracer"][{"nriver": i}] = xr.DataArray(
+                np.where(np.isnan(entry.tracers), default, entry.tracers),
+                dims=("river_time", "ntracers"),
+            )
+
+        for river in sorted({c.river for c in spread_cells}):
+            cells = [c for c in spread_cells if c.river == river]
+            logging.info(
+                "River `%s` is spread over %d cells; it shares %d of them with %d other "
+                "river(s).",
+                river,
+                len(cells),
+                sum(c.entry is not None for c in cells),
+                len({name for c in cells for name in c.small_rivers}),
+            )
+        return ds
 
     def _find_adjusted_stations(self, data: RiverDataset) -> xr.Dataset | None:
         """Find the stations of ``data`` that ``station_adjustments`` adjusts.
@@ -2057,14 +2443,7 @@ class RiverForcing:
         used_names = {str(n) for n in ds.river_name.values}
         new_rivers = []
         for idx_pair, river_list in groups:
-            base = OVERLAP_RIVER_PREFIX + sorted(river_list)[0].replace(
-                self._river_name_prefix, ""
-            )
-            name, k = base, 1
-            while name in used_names:
-                k += 1
-                name = f"{base}_{k}"
-            used_names.add(name)
+            name = self._new_overlap_name(river_list, used_names)
             logging.debug(f"{name} at {idx_pair}: {', '.join(river_list)}")
             self.indices[name] = [idx_pair]
             new_rivers.append((name, tuple(idx_pair)))
@@ -2093,13 +2472,26 @@ class RiverForcing:
         ds_updated.attrs = ds.attrs
         return ds_updated
 
+    def _new_overlap_name(self, members: list[str], used_names: set[str]) -> str:
+        """Name the river that merges ``members``, and add the name to ``used_names``."""
+        base = OVERLAP_RIVER_PREFIX + sorted(members)[0].replace(
+            self._river_name_prefix, ""
+        )
+        name, k = base, 1
+        while name in used_names:
+            k += 1
+            name = f"{base}_{k}"
+        used_names.add(name)
+        return name
+
     def _placement(self) -> dict[str, dict[tuple[int, int], float]]:
         """For each river in ``self.indices``: the grid cells it enters through,
         each mapped to the share of the river's volume placed there.
 
         A river's volume is split evenly over its cells in ``self.indices``,
         except for a river in ``spread_cells``, which is spread from its one cell
-        there (``_spread_over_nearest_cells``), in order of river name.
+        there (``_spread_over_nearest_cells``), in order of river name. Such a river
+        skips the cells of other rivers, but for those in ``_find_shareable_cells``.
 
         Raises
         ------
@@ -2138,7 +2530,7 @@ class RiverForcing:
             for name, cells in self.indices.items()
             if name not in origins
             for cell in cells
-        }
+        } - self._shareable_cells
         for name, n in sorted(self.spread_cells.items()):
             # the origin of another spread river is free only if it is also this one's
             other_origins = set(origins.values()) - {origins[name]}
@@ -2155,7 +2547,8 @@ class RiverForcing:
         A source river places on each of its cells the share given by
         ``_placement``; a cell shared by several sources belongs to their
         ``overlap_*`` river. Volume scaling, merged volumes, placement fractions
-        and sort keys all derive from this.
+        and sort keys all derive from this. A river in ``spread_cells`` has all its
+        cells to itself until ``_share_cells`` mixes it with the others there.
         """
         placement = self._placement()
         overlap_names = {
@@ -2166,10 +2559,39 @@ class RiverForcing:
         for src, shares in placement.items():
             if src in overlap_names:
                 continue
+            spread = src in (self.spread_cells or ())
+            cell_owners = self._shared_cells if spread else owners
             for cell, share in shares.items():
-                owner = owners.get(cell, src)
+                owner = cell_owners.get(cell, src)
                 src_fraction[owner].setdefault(cell, {})[src] = share
         return src_fraction
+
+    def _sort_rivers(
+        self, ds: xr.Dataset, size: dict[str, float]
+    ) -> tuple[xr.Dataset, list[int]]:
+        """Order the rivers of ``ds`` and ``self.indices`` largest first and number them
+        from 1.
+
+        By a time-independent size (``_static_sort_keys``), so that the order and the
+        river IDs do not depend on the requested time window.
+
+        Returns
+        -------
+        tuple[xr.Dataset, list[int]]
+            The ordered dataset, and the former position of each of its rivers.
+        """
+        assert self.indices is not None
+        names = [str(n) for n in ds.river_name.values]
+        sort_keys = self._static_sort_keys(names, size)
+        sorted_nriver = sorted(
+            range(len(names)), key=lambda i: (-sort_keys[i], names[i])
+        )
+        sorted_names = [names[i] for i in sorted_nriver]
+        self.indices = {
+            name: self.indices[name] for name in sorted_names if name in self.indices
+        }
+        ds = ds.isel(nriver=sorted_nriver)
+        return self._reindex_nriver(ds), sorted_nriver
 
     def _static_sort_keys(self, names: list[str], size: dict[str, float]) -> np.ndarray:
         """Time-independent size of each river in ``names`` after overlap merging:
@@ -2278,7 +2700,8 @@ class RiverForcing:
         """Identify grid cells shared by multiple rivers.
 
         Scans through the river indices and finds all grid cell indices
-        (as tuples) that are associated with more than one river.
+        (as tuples) that are associated with more than one river. Rivers in
+        ``spread_cells`` are left out: they share cells only through ``_share_cells``.
 
         Returns
         -------
@@ -2293,6 +2716,8 @@ class RiverForcing:
 
         # Collect all index pairs used by multiple rivers
         for river_name, cells in self._placement().items():
+            if river_name in (self.spread_cells or ()):
+                continue
             for idx_pair in cells:
                 index_to_rivers[idx_pair].append(river_name)
 
@@ -2659,6 +3084,37 @@ class RiverForcing:
               kept those of the source.
         """
         return adjusted_stations_table(self.ds)
+
+    def spread_river_cells(self) -> pd.DataFrame:
+        """Table of the cells of the rivers in ``spread_cells``, with the small rivers
+        they share them with.
+
+        Everything is read from the ``spread_*`` variables of :attr:`ds`, which the
+        forcing file holds, too. They exist only with ``spread_shares_below``.
+
+        Returns
+        -------
+        pd.DataFrame
+            One row for each cell of a spread river and each small river in it, in order
+            of river name, distance in grid cells and name of the small river. A cell
+            that is not shared has one row. Empty without ``spread_shares_below``.
+
+            - ``river``: name of the spread river.
+            - ``eta_rho``, ``xi_rho``: the cell, counted from 0.
+            - ``lon``, ``lat``: position of the cell, in degrees.
+            - ``distance``: distance of the cell from the position of the river in the
+              source, in km.
+            - ``share``: fraction of the discharge of the river that enters the cell.
+            - ``discharge``: mean discharge of the river into the cell, in m3/s, over
+              the records of the forcing. It is the same in all rows of a cell, so count
+              it once.
+            - ``small_river``: name of the small river, or empty if the cell is not
+              shared.
+            - ``small_river_discharge``: mean discharge of the small river into the cell,
+              in m3/s, over the records of the forcing; 0 if the river is set to zero for
+              the minimum discharge, and missing if the cell is not shared.
+        """
+        return spread_river_cells_table(self.ds)
 
     def plot_locations(self, river_names: list[str] | str = INCLUDE_ALL_RIVER_NAMES):
         """Plots the original and updated river locations on a map projection.

@@ -31,6 +31,15 @@ RIVR2O_MIN_YEAR = 1903
 RIVR2O_MAX_YEAR = 2024
 SECONDS_PER_YEAR = 365.25 * 24 * 3600
 
+#: Units of the long-term size of a river (the ``vol`` variable), and what one of each
+#: is in m3/s
+M3S_PER_VOL_UNIT = {
+    "m3 s-1": 1.0,
+    "m3/s": 1.0,
+    "m^3/s": 1.0,
+    "km3/yr": 1e9 / SECONDS_PER_YEAR,
+}
+
 #: MARBL tracers the RIVR2O product supplies (both accounting modes produce
 #: exactly these keys).
 RIVR2O_PROVIDED_TRACERS = (
@@ -381,6 +390,8 @@ class RiverDataset:
     MIN_DISCHARGE_M3S: float | None = None
     """Minimum time-mean discharge (m3/s) required to keep a river; ``None``
     disables the filter."""
+    VOL_UNITS: ClassVar[str] = "m3 s-1"
+    """Units of the ``vol`` variable where the file does not give them."""
     start_time: datetime
     end_time: datetime
     dim_names: dict[str, str]
@@ -580,6 +591,33 @@ class RiverDataset:
             self.ds[self.opt_var_names["vol"]].values.astype(np.float64)
         )
         return {str(n): float(s) for n, s in zip(names, sizes)}
+
+    def long_term_discharge(self) -> dict[str, float]:
+        """Time-independent mean discharge of each river at its mouth, in m3/s, keyed
+        by river name: :meth:`static_river_size` in units of discharge and times the
+        ratio of mouth to station, but NaN where the dataset has no value.
+
+        Raises
+        ------
+        ValueError
+            If the units of the ``vol`` variable are not those of a discharge.
+        """
+        assert self.opt_var_names is not None
+        vol = self.ds[self.opt_var_names["vol"]]
+        units = vol.attrs.get("units", self.VOL_UNITS)
+        if units not in M3S_PER_VOL_UNIT:
+            raise ValueError(
+                f"The long-term discharge of the rivers is not known: `{vol.name}` of "
+                f"the river dataset is in {units!r}, not in one of "
+                f"{', '.join(M3S_PER_VOL_UNIT)}."
+            )
+        discharge = (
+            vol.values.astype(np.float64)
+            * M3S_PER_VOL_UNIT[units]
+            * self.ds[self.var_names["ratio"]].values.astype(np.float64)
+        )
+        names = self.ds[self.var_names["name"]].values
+        return {str(n): float(d) for n, d in zip(names, discharge)}
 
     def sort_by_river_volume(self, ds: xr.Dataset) -> xr.Dataset:
         """Sorts the dataset by river volume in descending order (largest rivers first),
@@ -874,6 +912,7 @@ class DaiRiverDataset(RiverDataset):
 
     COAST_SNAP_BUFFER_KM: float = 200.0
     DOMAIN_EDGE_BUFFER: int = 20
+    VOL_UNITS: ClassVar[str] = "km3/yr"
 
     filename: str | Path | list[str | Path] = field(
         default_factory=lambda: download_river_data("dai_trenberth_may2019.nc")

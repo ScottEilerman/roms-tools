@@ -3376,6 +3376,7 @@ _OMIT_IF_DEFAULT = {
     "convention": "ucla",
     "myroms_point_source": None,
     "spread_cells": None,
+    "spread_shares_below": None,
     "station_adjustments": None,
 }
 
