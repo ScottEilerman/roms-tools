@@ -141,7 +141,8 @@ def find_adjusted_stations(
     Raises
     ------
     ValueError
-        If an entry has no station, or two entries have the same one.
+        If an entry has no station, two entries have the same one, or the name of an
+        adjusted station is not unique.
     """
     names = np.asarray(names).astype(str)
     lats = np.asarray(lats, dtype=np.float64)
@@ -170,6 +171,11 @@ def find_adjusted_stations(
                 raise ValueError(
                     f"{where}: station `{names[station]}` is already adjusted by the "
                     f"entry {owner[station]!r}. A station can be in one entry only."
+                )
+            if np.count_nonzero(names == names[station]) > 1:
+                raise ValueError(
+                    f"{where}: several stations of the source are named "
+                    f"`{names[station]}`. An adjusted station needs a name of its own."
                 )
             owner[station] = entry["name"]
             rows.append((i, float(distance[station]), station))

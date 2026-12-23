@@ -621,6 +621,24 @@ class TestFindAdjustedStations:
         with pytest.raises(ValueError, match=r"`cape`, 111\.2 km away"):
             self.find({**adjustment, "within_km": 111.1})
 
+    def test_repeated_name(self):
+        """Stations are looked up by name later, so a repeated one is refused, but only
+        if it is that of an adjusted station.
+        """
+        lats, lons = np.array([0.0, 10.0, 20.0]), np.zeros(3)
+        names = np.array(["x_1", "x_2", "x_1"])
+
+        def find(lat):
+            entries = [
+                {"name": "e", "lat": lat, "lon": 0.0, "within_km": 5.0}
+                | {"discharge_factor": 0.5}
+            ]
+            return find_adjusted_stations(entries, names, lats, lons)
+
+        assert find(10.0)["adjusted_station"].values.tolist() == ["x_2"]
+        with pytest.raises(ValueError, match=r"'e'.*several stations.*`x_1`"):
+            find(20.0)
+
     def test_order_does_not_depend_on_the_source(self):
         adjustments = [
             {**entry("cape", within_km=500, discharge_factor=0.5)},
