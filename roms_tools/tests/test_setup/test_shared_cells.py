@@ -225,11 +225,13 @@ def without_record(ds):
 
 
 def digest(ds):
-    """Hash of every variable of a dataset with its type, attributes and values."""
+    """Hash of the variables of a dataset with their types, attributes and values, all
+    but the positions of adjusted stations.
+    """
     out = hashlib.sha256(repr(sorted(ds.attrs.items())).encode())
     for name, var in ds.variables.items():
-        # involves trigonometry, whose last bit may differ between machines
-        if name != "adjusted_distance":
+        # from trigonometry, here or in the grid: the last bit may differ elsewhere
+        if name not in ("adjusted_lat", "adjusted_lon", "adjusted_distance"):
             attrs = sorted(var.attrs.items())
             out.update(repr((name, var.dims, var.dtype.str, attrs)).encode())
             out.update(var.values.tobytes())
@@ -485,12 +487,12 @@ class TestOtherEntries:
             (
                 {**SPREAD, **RIVR2O},
                 True,
-                "f1d33c7f9d9a4f0cf36891434004d2505468458969d3ed7ff524a5695e8b155c",
+                "5d009e27fb2d238e34440816747fe6021188d04680225912204d63d817b4c665",
             ),
         ],
     )
     def test_without_the_option(self, build, grid, kwargs, adjusted, expected):
-        """Every variable and attribute is as it was before the option existed."""
+        """The forcing is as it was before the option existed."""
         if adjusted:
             kwargs = {
                 **kwargs,
@@ -887,6 +889,21 @@ class TestRecord:
         )
         assert rf.spread_river_cells()["distance"].tolist() == pytest.approx(
             [angle * R_EARTH / 1000], rel=1e-5
+        )
+
+    def test_small_rivers_in_order_of_name(self, build):
+        """Also if a later one is larger outside the shared cell."""
+        rf = build(
+            indices={"big": [(11, 12)], "dog": [(11, 11), (8, 6)], "cow": [(11, 11)]},
+            spread_cells={"big": 2},
+            spread_shares_below=100,
+        )
+        table = rf.spread_river_cells()
+        assert table["small_river"].tolist() == ["", "cow", "dog"]
+        np.testing.assert_allclose(
+            table["small_river_discharge"][1:],
+            [flow_of("cow").mean(), flow_of("dog").mean() / 2],
+            rtol=1e-6,
         )
 
     def test_agrees_with_the_forcing(self, shared):

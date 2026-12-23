@@ -1804,8 +1804,7 @@ class RiverForcing:
         """List the cells of the rivers in ``spread_cells``, in order of river name and
         then of distance from its own cell, with the small rivers they are shared with.
 
-        Those are in order of name, too, since the order of ``self.indices`` differs
-        between a new forcing and one from YAML. Must run before :meth:`_share_cells`.
+        Those are in order of name, too. Must run before :meth:`_share_cells`.
         """
         assert self.spread_cells is not None
         src_fraction = self._source_volume_fraction()
