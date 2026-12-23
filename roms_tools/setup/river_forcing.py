@@ -1804,7 +1804,8 @@ class RiverForcing:
         """List the cells of the rivers in ``spread_cells``, in order of river name and
         then of distance from its own cell, with the small rivers they are shared with.
 
-        Must run before :meth:`_share_cells`.
+        Those are in order of name, too, since the order of ``self.indices`` differs
+        between a new forcing and one from YAML. Must run before :meth:`_share_cells`.
         """
         assert self.spread_cells is not None
         src_fraction = self._source_volume_fraction()
@@ -1876,16 +1877,11 @@ class RiverForcing:
             .transpose("nriver", "river_time", "ntracers")
             .values.astype(np.float64)
         )
-        if supplied is not None:
-            for i, tracer_name in enumerate(ds["tracer_name"].values):
-                tracers[:, :, i] = (
-                    supplied[tracer_name]
-                    .isel(nriver=rows)
-                    .transpose("nriver", "river_time")
-                    .values
-                    if tracer_name in supplied
-                    else np.nan
-                )
+        # any other tracer is the same constant in all rivers
+        for i, tracer_name in enumerate(ds["tracer_name"].values):
+            if supplied is not None and tracer_name in supplied:
+                values = supplied[tracer_name].isel(nriver=rows)
+                tracers[:, :, i] = values.transpose("nriver", "river_time").values
         return dict(zip(entry_of, tracers))
 
     def _share_cells(
@@ -1956,21 +1952,19 @@ class RiverForcing:
                     volume = discharge_of(station_volume, stations.index(name))
                     discharge[name] = has_water * fraction * volume
                 shares = {river: share, **small_rivers}
-                # by name, since the order of the rivers differs between a new forcing
-                # and one from YAML
-                members = sorted(shares)
                 tracers = []
-                for name in members:
+                for name in shares:
                     holder = river if name == river else entry
                     values = own_tracers[name, holder].copy()
                     if name in given:
                         values[:, carbon] = final[row[name]].values[:, carbon]
                     values[:, temp] = final[row[holder]].values[:, temp]
                     tracers.append(values)
-                flow = np.stack([discharge[name] for name in members])
-                share_of = np.array([shares[name] for name in members])
-                mixture = mix_by_discharge(np.stack(tracers), flow, share_of)
-                mixed.append(SharedEntry(members, cell, flow.sum(axis=0), mixture))
+                flow = np.stack([discharge[name] for name in shares])
+                mixture = mix_by_discharge(
+                    np.stack(tracers), flow, np.array(list(shares.values()))
+                )
+                mixed.append(SharedEntry(list(shares), cell, flow.sum(axis=0), mixture))
             means = {name: float(flow.mean()) for name, flow in discharge.items()}
             flows.append((spread_cell, means.pop(river), means))
 

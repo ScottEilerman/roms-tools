@@ -40,7 +40,7 @@ class SharedEntry(NamedTuple):
     """The merged river that enters through one shared cell."""
 
     members: list[str]
-    """The spread river and the small rivers in the cell, in order of name."""
+    """The spread river, and then the small rivers in the cell in order of name."""
     cell: tuple[int, int]
     """The cell, as ``(eta_rho, xi_rho)``."""
     discharge: np.ndarray
