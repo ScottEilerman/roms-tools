@@ -1,6 +1,7 @@
 import importlib.metadata
 import itertools
 import logging
+import math
 import time
 import typing
 import warnings
@@ -9,6 +10,7 @@ from copy import deepcopy
 from dataclasses import asdict, fields, is_dataclass
 from datetime import datetime
 from enum import StrEnum
+from numbers import Real
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
@@ -2945,12 +2947,10 @@ def normalize_paths(value: Any) -> Any:
     if isinstance(value, list):
         return [normalize_paths(v) for v in value]
     if isinstance(value, dict):
-        # The names in a grid's `closed_areas` and `passages` and in an ESPER source's
-        # `regions` are text, even with a "/" in them
-        return {
-            k: v if k in ("closed_areas", "passages", "regions") else normalize_paths(v)
-            for k, v in value.items()
-        }
+        # The names in these options (of a grid, an ESPER source and river forcing) are
+        # text, even with a "/" in them
+        names = ("closed_areas", "passages", "regions", "station_adjustments")
+        return {k: v if k in names else normalize_paths(v) for k, v in value.items()}
     return value
 
 
@@ -3254,8 +3254,19 @@ def build_bgc_companions(
     return companions
 
 
+def is_finite_number(value: Any) -> bool:
+    """Whether a value is a real number, not True or False, NaN or infinite."""
+    return (
+        isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+    )
+
+
 def check_named_mappings(
-    value: Any, option: str, noun: str, keys: Sequence[str]
+    value: Any,
+    option: str,
+    noun: str,
+    keys: Sequence[str],
+    optional: Sequence[str] = (),
 ) -> Iterator[tuple[str, Mapping[str, Any]]]:
     """Check an option that is a list of mappings, each with a name of its own.
 
@@ -3269,13 +3280,15 @@ def check_named_mappings(
         What a mapping describes, for the messages.
     keys : sequence of str
         The keys that each mapping has, "name" among them.
+    optional : sequence of str, optional
+        The keys that a mapping may have besides these.
 
     Yields
     ------
     str
         The place and the name of a mapping, to begin a message about it.
     Mapping
-        The mapping, with exactly these keys. Only the name is checked.
+        The mapping, with no other keys than these. Only the name is checked.
 
     Raises
     ------
@@ -3284,18 +3297,20 @@ def check_named_mappings(
     """
     if value is None:
         return
+    key_list = ", ".join(keys)
+    if optional:
+        key_list += f" and, optionally, {', '.join(optional)}"
     if not isinstance(value, list | tuple):
         raise ValueError(
             f"`{option}` must be a list of {noun}s, each a mapping with the keys "
-            f"{', '.join(keys)}; got {value!r}."
+            f"{key_list}; got {value!r}."
         )
     names: set[str] = set()
     for i, item in enumerate(value):
         where = f"{option}[{i}]"
         if not isinstance(item, Mapping):
             raise ValueError(
-                f"{where} must be a mapping with the keys {', '.join(keys)}; got "
-                f"{item!r}."
+                f"{where} must be a mapping with the keys {key_list}; got {item!r}."
             )
         name = item.get("name")
         if name is not None:
@@ -3304,11 +3319,11 @@ def check_named_mappings(
         missing = [key for key in keys if key not in item]
         if missing:
             raise ValueError(f"{where} lacks {', '.join(missing)}.")
-        extra = [str(key) for key in item if key not in keys]
+        extra = [str(key) for key in item if key not in (*keys, *optional)]
         if extra:
             raise ValueError(
                 f"{where} has unknown keys: {', '.join(extra)}. The keys are "
-                f"{', '.join(keys)}."
+                f"{key_list}."
             )
 
         if not isinstance(name, str) or not name.strip():
@@ -3361,6 +3376,7 @@ _OMIT_IF_DEFAULT = {
     "convention": "ucla",
     "myroms_point_source": None,
     "spread_cells": None,
+    "station_adjustments": None,
 }
 
 
