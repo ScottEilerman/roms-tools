@@ -1923,7 +1923,6 @@ class RiverForcing:
         """
         row = {str(name): i for i, name in enumerate(ds["river_name"].values)}
         stations = [str(name) for name in station_volume["river_name"].values]
-        final = ds["river_tracer"].transpose("nriver", "river_time", "ntracers")
 
         def discharge_of(volume: xr.DataArray, i: int) -> np.ndarray:
             return np.nan_to_num(volume.isel(nriver=i).values.astype(np.float64))
@@ -1939,6 +1938,24 @@ class RiverForcing:
         temp: list[int] = []
         if self.surface_forcing_source is not None:
             temp = [_tracer_index(ds.tracer_name.values, "temp")]
+        # read at once, since `river_tracer` can be lazy
+        rewritten = set()
+        for spread_cell in spread_cells:
+            if spread_cell.entry is not None:
+                members = {spread_cell.river, *spread_cell.small_rivers}
+                rewritten |= members & given
+                if temp:
+                    rewritten |= {spread_cell.river, spread_cell.entry}
+        final_rows = sorted(rewritten)
+        final = dict(
+            zip(
+                final_rows,
+                ds["river_tracer"]
+                .isel(nriver=[row[name] for name in final_rows])
+                .transpose("nriver", "river_time", "ntracers")
+                .values,
+            )
+        )
 
         mixed = []
         flows = []
@@ -1956,8 +1973,9 @@ class RiverForcing:
                     holder = river if name == river else entry
                     values = own_tracers[name, holder].copy()
                     if name in given:
-                        values[:, carbon] = final[row[name]].values[:, carbon]
-                    values[:, temp] = final[row[holder]].values[:, temp]
+                        values[:, carbon] = final[name][:, carbon]
+                    if temp:
+                        values[:, temp] = final[holder][:, temp]
                     tracers.append(values)
                 flow = np.stack([discharge[name] for name in shares])
                 mixture = mix_by_discharge(
