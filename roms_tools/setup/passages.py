@@ -8,7 +8,6 @@ slope limit. Nothing becomes shallower, and the land mask stays as it is.
 import json
 import math
 from collections.abc import Mapping, Sequence
-from numbers import Real
 from typing import Any
 
 import numpy as np
@@ -18,7 +17,11 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import breadth_first_order, dijkstra, maximum_flow
 
 from roms_tools.constants import R_EARTH
-from roms_tools.setup.utils import check_named_mappings, latlon_to_xyz
+from roms_tools.setup.utils import (
+    check_named_mappings,
+    is_finite_number,
+    latlon_to_xyz,
+)
 
 _PASSAGE_KEYS = ("name", "points", "least_depth")
 
@@ -103,7 +106,7 @@ def check_passages(
                 f"latitude] pairs; got {points!r}."
             )
         least_depth = passage["least_depth"]
-        if not _is_finite_number(least_depth):
+        if not is_finite_number(least_depth):
             raise ValueError(
                 f"{where}: `least_depth` must be a finite number of meters; got "
                 f"{least_depth!r}."
@@ -126,18 +129,12 @@ def check_passages(
     return checked
 
 
-def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
-    )
-
-
 def _check_point(point: Any, where: str) -> list[float]:
     """Return a [longitude, latitude] pair as floats, or raise a ValueError."""
     if (
         not isinstance(point, list | tuple)
         or len(point) != 2
-        or not all(_is_finite_number(value) for value in point)
+        or not all(is_finite_number(value) for value in point)
     ):
         raise ValueError(
             f"{where} must be a [longitude, latitude] pair of numbers; got {point!r}."

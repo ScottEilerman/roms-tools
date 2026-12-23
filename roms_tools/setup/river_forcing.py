@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal, TypeAlias, cast
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import xarray as xr
 from dask.diagnostics import ProgressBar
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -45,6 +46,12 @@ from roms_tools.setup.bgc_model import (
     bgc_model_to_name,
     validate_bgc_model,
 )
+from roms_tools.setup.station_adjustments import (
+    STATION_DIM,
+    adjusted_stations_table,
+    check_station_adjustments,
+    find_adjusted_stations,
+)
 from roms_tools.setup.utils import (
     RawDataSource,
     add_time_info_to_ds,
@@ -72,6 +79,8 @@ VALID_CONVERT_TO_CLIMATOLOGY = ("never", "if_any_missing", "always")
 AIR_TEMP_COVERAGE_TOLERANCE_DAYS = 1.0
 # Name prefix of the synthetic rivers that merge rivers sharing a grid cell.
 OVERLAP_RIVER_PREFIX = "overlap_"
+# Discharge of the adjusted stations before the factor, while the forcing is built
+UNSCALED_VOLUME = "unscaled_volume"
 
 TRiverIndex: TypeAlias = dict[tuple[int, int], list[str]]
 # river name -> grid cell -> source river name -> fraction of that source's volume
@@ -663,6 +672,49 @@ class RiverForcing:
         by another river is skipped. Rivers in ``spread_cells`` are placed last, in
         order of name, so a river that shares its own cell with an unspread river,
         or with a spread river that comes first, does not get that cell.
+    station_adjustments : list[dict], optional
+        Corrections to the river stations near given positions, for rivers whose
+        discharge or carbon in the source is known to be wrong. Defaults to ``None``,
+        which adjusts nothing. Each entry is a mapping with the keys:
+
+        - ``name`` (str): A label for messages and the record, different from the
+          others.
+        - ``lat``, ``lon`` (float): A position, in degrees. Longitudes within
+          [-180, 180] and within [0, 360] both work for any source.
+        - ``within_km`` (float): The entry adjusts every station of the source at
+          most this far from the position. What counts is the position of the station
+          in the source, not that of its river cell.
+        - ``discharge_factor`` (float, optional): Multiplies the discharge of these
+          stations at all times.
+        - ``alk``, ``dic`` (float or list of 12 floats, optional): Alkalinity
+          (meq/m3) and DIC (mmol/m3) of these stations, as one number or as one for
+          each calendar month, January first. Give both or neither; they need
+          ``include_bgc=True``.
+
+        Example:
+            station_adjustments = [
+                {'name': 'big river', 'lat': 10.0, 'lon': 50.0, 'within_km': 50,
+                 'discharge_factor': 0.5, 'alk': 1500.0, 'dic': 1550.0},
+            ]
+
+        The factor applies before anything else uses the discharge: the minimum
+        discharge, the merging of rivers that share a cell, and the spreading. River
+        IDs and cells do not change. With RIVR2O in ``"per_river"`` mode, which divides
+        a yearly export by the discharge, the export stays and the concentrations
+        change: they rise for a factor below 1, also in other rivers on the same RIVR2O
+        cell.
+
+        ``alk`` and ``dic`` are the whole of what enters: no organic carbon is added.
+        ``ALK_ALT_CO2`` and ``DIC_ALT_CO2`` take the same values, and all other
+        tracers stay as they are. Each record takes the values of the calendar month
+        it lies in, without interpolation; ROMS interpolates between records, so with
+        monthly records the change from one month to the next is gradual. In a river
+        merged from stations that share a cell, the values are mixed with those of the
+        other stations by discharge.
+
+        An entry without a station, and a station in two entries, raise an error. The
+        forcing file lists the adjusted stations in variables named ``adjusted_*``; see
+        :meth:`adjusted_stations`.
     coast_snap_buffer_km : float, optional
         Maximum distance (in km) between a river mouth and the nearest
         coastal grid cell. River stations farther than this threshold are
@@ -754,6 +806,9 @@ class RiverForcing:
     """River names mapped to the number of coastal land cells near the river's
     cell in ``indices`` to spread its discharge over, with equal flux through
     every wet face. ``None`` spreads no river."""
+    station_adjustments: list[dict[str, Any]] | None = None
+    """Corrections to the discharge, or the alkalinity and DIC, of the river stations
+    near given positions. ``None`` adjusts nothing."""
 
     ds: xr.Dataset = field(init=False, repr=False)
     """An xarray Dataset containing post-processed variables ready for input into
@@ -850,9 +905,14 @@ class RiverForcing:
             )
             data.extract_named_rivers(source_indices)
 
-        # fail before building the forcing if `spread_cells` cannot be applied
+        # fail before building the forcing if `spread_cells` or `station_adjustments`
+        # cannot be applied
         self._placement()
-        ds = self._create_river_forcing(data)
+        adjusted = self._find_adjusted_stations(data)
+        ds = self._create_river_forcing(data, adjusted)
+        if adjusted is not None:
+            ds, adjusted = self._record_discharge(ds, adjusted)
+            station_volume = ds["river_volume"]
         ds = self._handle_overlapping_rivers(ds)
         # Largest rivers first, by a time-independent size, so the order and
         # river IDs do not depend on the requested time window.
@@ -877,6 +937,8 @@ class RiverForcing:
 
         if self.include_bgc and self.bgc_source is not None:
             ds = self._apply_bgc_tracers(ds)
+            if adjusted is not None:
+                ds = self._apply_adjusted_carbon(ds, adjusted, station_volume)
 
         if self.surface_forcing_source is not None:
             ds = self._apply_river_temperature(ds)
@@ -889,6 +951,9 @@ class RiverForcing:
 
         if self.convention == "myroms":
             ds = self._to_myroms(ds)
+
+        if adjusted is not None:
+            ds = ds.assign(adjusted.data_vars)
 
         ds.attrs["model_reference_date"] = str(self.model_reference_date)
 
@@ -926,6 +991,10 @@ class RiverForcing:
             )
         self._validate_indices()
         self._validate_spread_cells()
+        self.station_adjustments = check_station_adjustments(
+            self.station_adjustments,
+            self.bgc_model.TRACER_NAMES if self.include_bgc else (),
+        )
         self.surface_forcing_source = self._normalized_surface_forcing_source()
 
     def _normalized_source(self) -> RawDataSource:
@@ -1614,7 +1683,160 @@ class RiverForcing:
 
         return river_indices
 
-    def _create_river_forcing(self, data: RiverDataset):
+    def _find_adjusted_stations(self, data: RiverDataset) -> xr.Dataset | None:
+        """Find the stations of ``data`` that ``station_adjustments`` adjusts.
+
+        Returns
+        -------
+        xr.Dataset or None
+            The record of :func:`find_adjusted_stations`, or ``None`` without
+            adjustments.
+        """
+        if self.station_adjustments is None:
+            return None
+        adjusted = find_adjusted_stations(
+            self.station_adjustments,
+            data.ds[data.var_names["name"]].values,
+            data.ds[data.var_names["latitude"]].values,
+            data.ds[data.var_names["longitude"]].values,
+        )
+        for entry in self.station_adjustments:
+            stations = adjusted["adjusted_station"].values[
+                adjusted["adjusted_entry"].values == entry["name"]
+            ]
+            logging.info(
+                "`station_adjustments` entry %r adjusts %d station(s): %s.",
+                entry["name"],
+                len(stations),
+                ", ".join(stations),
+            )
+        if (
+            isinstance(self.bgc_source, Rivr2oBgcSource)
+            and self.bgc_source.discharge_accounting == "per_river"
+            and np.any(adjusted["adjusted_discharge_factor"].values != 1)
+        ):
+            logging.warning(
+                "RIVR2O in 'per_river' mode divides a yearly export by the discharge. A "
+                "`discharge_factor` leaves the export of a river as it is and changes "
+                "the concentrations, also in other rivers on the same RIVR2O cell."
+            )
+        return adjusted
+
+    @staticmethod
+    def _record_discharge(
+        ds: xr.Dataset, adjusted: xr.Dataset
+    ) -> tuple[xr.Dataset, xr.Dataset]:
+        """Move the mean discharge of the adjusted stations, before and after the
+        factor, from ``ds`` into the record.
+
+        Must run before rivers are merged and small ones are set to zero.
+        """
+        names = [str(name) for name in ds.river_name.values]
+        rows = [names.index(name) for name in adjusted["adjusted_station"].values]
+        volumes = {
+            "before": ds[UNSCALED_VOLUME],
+            "after": ds["river_volume"].isel(nriver=rows),
+        }
+        adjusted = adjusted.copy()
+        for when, volume in volumes.items():
+            adjusted[f"adjusted_discharge_{when}"] = (
+                STATION_DIM,
+                volume.astype(np.float64).mean("river_time").values,
+                {
+                    "long_name": f"Mean discharge of the station {when} the factor, "
+                    "over the records of this file; not yet merged with other "
+                    "stations or set to zero below the minimum discharge",
+                    "units": "m^3/s",
+                },
+            )
+        return ds.drop_vars(UNSCALED_VOLUME), adjusted
+
+    def _apply_adjusted_carbon(
+        self, ds: xr.Dataset, adjusted: xr.Dataset, station_volume: xr.DataArray
+    ) -> xr.Dataset:
+        """Write the alkalinity and DIC of ``station_adjustments`` into
+        ``river_tracer``.
+
+        An adjusted station has the given values. A river merged from stations that
+        share a cell has the mean over its stations, weighted by the discharge each
+        puts there, or, when there is none, by its share alone. The other stations of
+        such a river count with the values they have without the merging.
+
+        Parameters
+        ----------
+        ds : xr.Dataset
+            The river forcing with its final rivers and BGC tracers.
+        adjusted : xr.Dataset
+            The record of the adjusted stations.
+        station_volume : xr.DataArray
+            Discharge of each station before rivers were merged.
+
+        Returns
+        -------
+        xr.Dataset
+            ``ds`` with the four alkalinity and DIC tracers of these rivers replaced.
+        """
+        adjusted = adjusted.isel(
+            {STATION_DIM: np.isfinite(adjusted["adjusted_alk"].values[:, 0])}
+        )
+        given = {str(n): i for i, n in enumerate(adjusted["adjusted_station"].values)}
+
+        # Each river that takes given values, with its stations and their shares
+        members: dict[str, dict[str, float]] = {}
+        for river, cells in self._source_volume_fraction().items():
+            shares = {src: f for cell in cells.values() for src, f in cell.items()}
+            if river in given:
+                members[river] = {river: 1.0}
+            elif given.keys() & shares.keys():
+                members[river] = dict(sorted(shares.items()))
+        if not members:
+            return ds
+
+        # A climatology has no calendar dates, only months
+        month = ds["month"] if "month" in ds.coords else ds["abs_time"].dt.month
+        by_record = {
+            "adjusted_month": xr.DataArray(month.values - 1, dims="river_time")
+        }
+        alk = adjusted["adjusted_alk"].isel(by_record)
+        dic = adjusted["adjusted_dic"].isel(by_record)
+        carbon = {"ALK": alk, "DIC": dic, **BGCMarbl.derive_alt_co2(dic, alk)}
+
+        volume = {
+            str(name): np.nan_to_num(station_volume.isel(nriver=i).values)
+            for i, name in enumerate(station_volume["river_name"].values)
+            if any(name in shares for shares in members.values())
+        }
+        row = {str(name): i for i, name in enumerate(ds.river_name.values)}
+        rows = [row[river] for river in members]
+        # A source with values for each station gave the other members their own. Any
+        # other source was sampled at the merged river, and gave it one for all of them.
+        per_station = self._get_bgc_dataset().precomputed_concentrations
+
+        for tracer_name, table in carbon.items():
+            tracer = {"ntracers": _tracer_index(ds.tracer_name.values, tracer_name)}
+            source = ds["river_tracer"].isel(tracer).to_numpy().copy()
+            values = table.transpose(STATION_DIM, "river_time").values
+            mixed = np.empty((source.shape[0], len(members)))
+            for k, (river, shares) in enumerate(members.items()):
+                concentration = np.stack(
+                    [
+                        values[given[src]]
+                        if src in given
+                        else source[:, row[src if per_station else river]]
+                        for src in shares
+                    ]
+                )
+                share = np.array(list(shares.values()))[:, np.newaxis]
+                weight = share * np.stack([volume[src] for src in shares])
+                weight = np.where(weight.sum(axis=0) > 0, weight, share)
+                mixed[:, k] = (weight * concentration).sum(axis=0) / weight.sum(axis=0)
+            source[:, rows] = mixed
+            ds["river_tracer"][tracer] = source
+        return ds
+
+    def _create_river_forcing(
+        self, data: RiverDataset, adjusted: xr.Dataset | None = None
+    ):
         """Create river forcing data for volume flux and tracers (temperature, salinity,
         BGC tracers).
 
@@ -1633,12 +1855,17 @@ class RiverForcing:
             - `var_names`: A dictionary mapping variable names (e.g., `"flux"`, `"ratio"`, `"name"`) to the corresponding variable names in the dataset.
             - `dim_names`: A dictionary mapping dimension names (e.g., `"time"`, `"station"`) to the corresponding dimension names in the dataset.
 
+        adjusted : xr.Dataset, optional
+            The record of the stations that `station_adjustments` adjusts, whose
+            discharge is multiplied by its factors.
+
         Returns
         -------
         xr.Dataset
             A new `xarray.Dataset` containing the computed river forcing data. The dataset includes:
             - `river_volume`: A `DataArray` representing the river volume flux (m³/s).
             - `river_tracer`: A `DataArray` representing tracer data for temperature, salinity and BGC tracers (if specified) for each river over time.
+            - `UNSCALED_VOLUME`: only with ``adjusted``, the volume flux of its stations before the factor.
         """
         source = self.source
         if source is None:
@@ -1682,6 +1909,16 @@ class RiverForcing:
         river_volume = river_volume.rename(
             {data.dim_names["time"]: "river_time", data.dim_names["station"]: "nriver"}
         )
+        if adjusted is not None:
+            names = data.ds[data.var_names["name"]].values.astype(str).tolist()
+            rows = [names.index(name) for name in adjusted["adjusted_station"].values]
+            unscaled = river_volume.isel(nriver=rows).transpose("river_time", "nriver")
+            ds[UNSCALED_VOLUME] = (("river_time", STATION_DIM), unscaled.data)
+            factors = np.ones(len(names))
+            factors[rows] = adjusted["adjusted_discharge_factor"].values
+            river_volume = (river_volume * xr.DataArray(factors, dims="nriver")).astype(
+                np.float32
+            )
         ds["river_volume"] = river_volume
         ds["river_volume"].attrs["long_name"] = "River volume flux"
         ds["river_volume"].attrs["units"] = "m^3/s"
@@ -1746,6 +1983,10 @@ class RiverForcing:
 
         logging.info("Loading river discharge volume and tracer data from source...")
         with ProgressBar():
+            if adjusted is not None:
+                # together, so that the source is read once
+                volumes = ds[["river_volume", UNSCALED_VOLUME]].compute()
+                ds = ds.assign(volumes.data_vars)
             ds["river_volume"] = ds["river_volume"].compute(keep_attrs=True)
             ds["river_tracer"] = ds["river_tracer"].compute(keep_attrs=True)
 
@@ -2391,6 +2632,33 @@ class RiverForcing:
                 logging.warning(
                     "Consider `convert_to_climatology='if_any_missing'` to fill missing values with climatological data."
                 )
+
+    def adjusted_stations(self) -> pd.DataFrame:
+        """Table of the river stations that ``station_adjustments`` adjusted.
+
+        Everything is read from the ``adjusted_*`` variables of :attr:`ds`, which the
+        forcing file holds, too.
+
+        Returns
+        -------
+        pd.DataFrame
+            One row per station, in the order of the entries and then by distance;
+            empty without adjustments.
+
+            - ``entry``, ``station``: name of the entry, and of the station in the
+              source.
+            - ``lat``, ``lon``: position of the station in the source, in degrees.
+            - ``distance``: distance from the position of the entry, in km.
+            - ``discharge_factor``: the factor, 1 if the entry has none.
+            - ``discharge_before``, ``discharge_after``: mean discharge of the station
+              before and after the factor, in m3/s, over the records of the forcing.
+              It is not yet merged with that of other stations, or set to zero below
+              the minimum discharge.
+            - ``alk_01`` to ``alk_12``, ``dic_01`` to ``dic_12``: alkalinity (meq/m3)
+              and DIC (mmol/m3) given for each calendar month; missing if the station
+              kept those of the source.
+        """
+        return adjusted_stations_table(self.ds)
 
     def plot_locations(self, river_names: list[str] | str = INCLUDE_ALL_RIVER_NAMES):
         """Plots the original and updated river locations on a map projection.
