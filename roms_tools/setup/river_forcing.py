@@ -679,9 +679,43 @@ class RiverForcing:
         and no connectivity check, so a cell far away, across a narrow peninsula
         or on an island can be picked. Several of the cells can also face the
         same ocean cell. Look at the result with ``plot_locations``. A cell used
-        by another river is skipped. Rivers in ``spread_cells`` are placed last, in
-        order of name, so a river that shares its own cell with an unspread river,
-        or with a spread river that comes first, does not get that cell.
+        by another river is skipped, unless ``spread_shares_below`` allows to share
+        it: in a dataset with many small stations, such as GloFAS, nearly every cell
+        of a delta can be in use, and the river then ends up far from its mouth.
+        Rivers in ``spread_cells`` are placed last, in order of name, so a river that
+        shares its own cell with an unspread river, or with a spread river that comes
+        first, does not get that cell.
+    spread_shares_below : float, optional
+        Lets the rivers in ``spread_cells`` share cells with small rivers. A cell is
+        free for them if its other rivers together bring less than this mean
+        discharge, in m3/s, into it. Defaults to ``None``, which shares no cell and
+        changes nothing. Needs ``spread_cells``. A cell of another river in
+        ``spread_cells`` is never shared, whatever its size.
+
+        Example:
+            spread_cells = {'Lagarfljot': 4}, spread_shares_below = 50.0
+
+        What counts is the long-term mean discharge that the dataset gives for each
+        river (``vol_stn``, times the ratio of mouth to station), after any
+        ``discharge_factor`` of ``station_adjustments``, so that the cells do not
+        depend on ``start_time`` and ``end_time``. A river for which it is missing
+        keeps its cells to itself, and a dataset that gives something else, such as a
+        drainage area, raises an error if its units say so.
+
+        A shared cell becomes one ``overlap_*`` river with the summed discharge. Its
+        tracers are the mean over its rivers, weighted by discharge, of the values
+        that each of them has without the sharing, including those of
+        ``station_adjustments`` and ``surface_forcing_source``. A river does not count
+        for a tracer that the BGC source does not give for it; only if no river in the
+        cell has a value, the fill value is used. (In a cell that rivers share without
+        this option, a value missing in one of them counts as zero.) In records
+        without discharge the rivers are weighted by the share of their discharge that
+        they put there. A small river that is zero for ``min_discharge_m3s`` stays
+        zero, and does not count for the tracers.
+
+        The forcing file lists every cell of the spread rivers, with its distance from
+        the position of the river in the dataset and the small rivers in it, in
+        variables named ``spread_*``; see :meth:`spread_river_cells`.
     station_adjustments : list[dict], optional
         Corrections to the river stations near given positions, for rivers whose
         discharge or carbon in the source is known to be wrong. Defaults to ``None``,
@@ -744,6 +778,7 @@ class RiverForcing:
         discharge, also when one of them is in ``spread_cells``. If all but one of
         them are, that one counts with its discharge into all of its cells, except
         those it shares with another river that is not in ``spread_cells``.
+        ``spread_shares_below`` changes nothing in this.
     convention : {"ucla", "myroms"}, optional
         ROMS version the river forcing is written for. ``"myroms"`` writes the point
         sources read by myroms (https://www.myroms.org), following ``frc_rivers.cdl``;
