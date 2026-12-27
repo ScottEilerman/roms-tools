@@ -328,6 +328,8 @@ def test_dates_at_the_limits_are_written(changes):
         ({"start_time": "0001-01-01"}, "`start_time` must be between"),
         ({"end_time": "9999-12-31"}, "`end_time` must be between"),
         ({"start_time": "0001-01-01T00:00:00+01:00"}, "`start_time` is out of range"),
+        # the window is more than 292 years after this reference date
+        ({"model_reference_date": "1700-01-01"}, "`start_time` must be between"),
         ({"model_reference_date": "0001-01-01"}, "`model_reference_date` must be"),
         ({"model_reference_date": "9999-12-31"}, "`model_reference_date` must be"),
     ],
