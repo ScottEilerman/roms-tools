@@ -10,6 +10,14 @@ Grid
 
    roms_tools.Grid
 
+Idealized Box
+-------------
+
+.. autosummary::
+   :toctree: generated/
+
+   roms_tools.IdealizedBox
+
 Tidal Forcing
 ------------------
 

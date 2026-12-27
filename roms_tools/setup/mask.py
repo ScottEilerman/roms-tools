@@ -25,6 +25,15 @@ CLOSED_AREAS_ATTR = "closed_areas"
 CLOSED_AREAS_FILLED_BASINS_ATTR = "closed_areas_filled_basins"
 
 
+def set_rho_mask(ds: xr.Dataset, mask: np.ndarray | xr.DataArray) -> None:
+    """Store a land/water mask at rho-points in the grid dataset, with its attributes."""
+    ds["mask_rho"] = xr.DataArray(mask.astype(np.int32), dims=("eta_rho", "xi_rho"))
+    ds["mask_rho"].attrs = {
+        "long_name": "Mask at rho-points",
+        "units": "land/water (0/1)",
+    }
+
+
 def add_mask(
     ds: xr.Dataset,
     shapefile: str | Path | None = None,
@@ -189,11 +198,7 @@ def add_mask(
         )
         ds.attrs[CLOSED_AREAS_FILLED_BASINS_ATTR] = json.dumps(basins)
 
-    ds["mask_rho"] = xr.DataArray(mask.astype(np.int32), dims=("eta_rho", "xi_rho"))
-    ds["mask_rho"].attrs = {
-        "long_name": "Mask at rho-points",
-        "units": "land/water (0/1)",
-    }
+    set_rho_mask(ds, mask)
 
     return ds
 

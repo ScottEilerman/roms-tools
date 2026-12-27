@@ -25,6 +25,7 @@ from roms_tools.setup.initial_conditions import (  # noqa: F401
     InitialConditionsSource,
 )
 from roms_tools.setup.nesting import align_grids, make_nesting_info  # noqa: F401
+from roms_tools.setup.idealized_box import IdealizedBox  # noqa: F401
 from roms_tools.plot import plot_nesting  # noqa: F401
 from roms_tools.setup.river_forcing import RiverForcing  # noqa: F401
 from roms_tools.setup.surface_forcing import SurfaceForcing  # noqa: F401
