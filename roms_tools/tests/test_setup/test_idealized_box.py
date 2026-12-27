@@ -135,6 +135,8 @@ def test_surface_records_enclose_the_window(box):
             "relative time: days since 2000-01-01 00:00:00"
         )
         assert "cycle_length" not in time.attrs
+    attrs = box.surface_forcing_ds.attrs
+    assert attrs["model_reference_date"] == "2000-01-01 00:00:00"
 
 
 def test_initial_state_is_at_rest(box):
