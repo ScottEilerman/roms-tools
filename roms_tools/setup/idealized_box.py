@@ -1,10 +1,11 @@
 """Input files of a flat, horizontally uniform box, made from numbers alone."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from functools import cached_property
 from numbers import Integral
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import xarray as xr
@@ -20,46 +21,66 @@ from roms_tools.setup.utils import (
     is_finite_number,
 )
 from roms_tools.utils import save_datasets
-from roms_tools.vertical_coordinate import compute_depth_coordinates
+from roms_tools.vertical_coordinate import compute_cs, compute_depth_coordinates
 
-# name: (time dimension, horizontal dimensions, argument, units, long_name)
-_SURFACE_FLUXES = {
-    "sustr": (
-        "sms_time",
-        ("eta_rho", "xi_u"),
-        "wind_stress_x",
-        "N/m^2",
-        "surface momentum stress in x-direction",
-    ),
-    "svstr": (
-        "sms_time",
-        ("eta_v", "xi_rho"),
-        "wind_stress_y",
-        "N/m^2",
-        "surface momentum stress in y-direction",
-    ),
-    "shflux": (
-        "shf_time",
-        ("eta_rho", "xi_rho"),
-        "heat_flux",
-        "W/m^2",
-        "net surface heat flux, short-wave included, positive into the ocean",
-    ),
-    "swflux": (
-        "swf_time",
-        ("eta_rho", "xi_rho"),
-        "freshwater_flux",
-        "cm/day",
-        "surface water flux, positive out of the ocean",
-    ),
-    "swrad": (
-        "srf_time",
-        ("eta_rho", "xi_rho"),
-        "shortwave",
-        "W/m^2",
-        "downward short-wave (solar) radiation",
-    ),
-}
+# the span of datetime64[ns], in whole days, and the longest time between two of its
+# dates that timedelta64[ns] holds
+_EARLIEST_RECORD = datetime(1677, 9, 22)
+_LATEST_RECORD = datetime(2262, 4, 11)
+_LONGEST_SPAN = timedelta(days=106751)
+_RECORD_MARGIN = timedelta(days=1)
+
+
+class _Flux(NamedTuple):
+    """How one surface flux is written."""
+
+    time: str
+    dims: tuple[str, str]
+    argument: str
+    units: str
+    long_name: str
+
+
+def _surface_fluxes() -> dict[str, _Flux]:
+    """The variables of the surface file, by name."""
+    swrad = get_variable_metadata()["swrad"]
+    return {
+        "sustr": _Flux(
+            "sms_time",
+            ("eta_rho", "xi_u"),
+            "wind_stress_x",
+            "N/m^2",
+            "surface momentum stress in x-direction",
+        ),
+        "svstr": _Flux(
+            "sms_time",
+            ("eta_v", "xi_rho"),
+            "wind_stress_y",
+            "N/m^2",
+            "surface momentum stress in y-direction",
+        ),
+        "shflux": _Flux(
+            "shf_time",
+            ("eta_rho", "xi_rho"),
+            "heat_flux",
+            "W/m^2",
+            "net surface heat flux, short-wave included, positive into the ocean",
+        ),
+        "swflux": _Flux(
+            "swf_time",
+            ("eta_rho", "xi_rho"),
+            "freshwater_flux",
+            "cm/day",
+            "surface water flux, positive out of the ocean",
+        ),
+        "swrad": _Flux(
+            "srf_time",
+            ("eta_rho", "xi_rho"),
+            "shortwave",
+            swrad["units"],
+            swrad["long_name"],
+        ),
+    }
 
 
 def _to_datetime(name: str, value: Any) -> datetime:
@@ -74,7 +95,10 @@ def _to_datetime(name: str, value: Any) -> datetime:
             raise ValueError(f"`{name}` is not an ISO 8601 date: {value!r}.") from None
     if isinstance(value, datetime):
         if value.tzinfo is not None:
-            value = value.astimezone(UTC).replace(tzinfo=None)
+            try:
+                value = value.astimezone(UTC).replace(tzinfo=None)
+            except OverflowError:
+                raise ValueError(f"`{name}` is out of range in UTC: {value}.") from None
         return value
     if isinstance(value, date):
         return datetime(value.year, value.month, value.day)
@@ -89,6 +113,14 @@ class IdealizedBox:
     the ocean starts at rest with a temperature that depends on depth alone. The
     surface fluxes are constant in space and time, for a model that reads prescribed
     fluxes. The files hold `nx` + 2 by `ny` + 2 rho-points.
+
+    The constructor checks the arguments; `grid_ds`, `initial_conditions_ds` and
+    `surface_forcing_ds` are made when first used. For a `Grid` object, save the box
+    and open the grid file with ``Grid(filename=...)``. There is no YAML round trip.
+
+    The ocean model may need a least number of cells in each direction
+    (roms-marbl-gpu: 6 in each tile), so a single column is a uniform box of that
+    size.
 
     Parameters
     ----------
@@ -134,11 +166,12 @@ class IdealizedBox:
         Surface water flux in cm/day, written as ``swflux``. The model takes it as
         evaporation minus precipitation: **a positive value removes water and makes
         the surface saltier; a negative value adds water and freshens it**. The
-        default is 0.
+        default is 0. It changes the volume and so the salinity, but with prescribed
+        fluxes the model's boundary-layer scheme does not see it as a buoyancy flux.
     shortwave : float, optional
         Downward short-wave radiation in W/m^2, written as ``swrad``. It is the part
-        of `heat_flux` that penetrates below the surface, not an addition to it. The
-        default is 0.
+        of `heat_flux` that penetrates below the surface, not an addition to it. Not
+        negative. The default is 0.
 
     Examples
     --------
@@ -185,20 +218,25 @@ class IdealizedBox:
     freshwater_flux: float = 0.0
     shortwave: float = 0.0
 
-    grid: Grid = field(init=False, repr=False)
-    """The grid of the box."""
-    initial_conditions_ds: xr.Dataset = field(init=False, repr=False)
-    """The initial conditions, at rest."""
-    surface_forcing_ds: xr.Dataset = field(init=False, repr=False)
-    """The surface fluxes, two records that enclose the window of the run."""
-
     def __post_init__(self):
         for name in ("start_time", "end_time", "model_reference_date"):
             setattr(self, name, _to_datetime(name, getattr(self, name)))
         self._input_checks()
-        self.grid = self._make_grid()
-        self.initial_conditions_ds = self._make_initial_conditions()
-        self.surface_forcing_ds = self._make_surface_forcing()
+
+    @cached_property
+    def grid_ds(self) -> xr.Dataset:
+        """The grid of the box, as `Grid` writes one."""
+        return self._grid.ds
+
+    @cached_property
+    def initial_conditions_ds(self) -> xr.Dataset:
+        """The initial conditions, at rest."""
+        return self._make_initial_conditions()
+
+    @cached_property
+    def surface_forcing_ds(self) -> xr.Dataset:
+        """The surface fluxes, two records that enclose the window of the run."""
+        return self._make_surface_forcing()
 
     def _input_checks(self):
         for name in ("nx", "ny", "N"):
@@ -219,25 +257,41 @@ class IdealizedBox:
             "surface_temperature",
             "temperature_gradient",
             "salinity",
-            *(spec[2] for spec in _SURFACE_FLUXES.values()),
+            *(flux.argument for flux in _surface_fluxes().values()),
         ]
         if self.constant_below is not None:
             numbers.append("constant_below")
         for name in numbers:
             value = getattr(self, name)
-            if not is_finite_number(value):
+            try:
+                finite = is_finite_number(value)
+                too_large = finite and abs(value) > np.finfo(np.float32).max
+            except OverflowError:  # an int beyond a float
+                finite = too_large = True
+            if not finite:
                 raise ValueError(f"`{name}` must be a finite number, got {value!r}.")
+            if too_large:
+                raise ValueError(f"`{name}` is too large for a float32.")
 
         for name in ("dx", "depth"):
             if getattr(self, name) <= 0:
                 raise ValueError(
                     f"`{name}` must be above 0, got {getattr(self, name)}."
                 )
+        # the grid file holds 1 / dx, and the initial file the temperature at depth
+        if 1 / self.dx > np.finfo(np.float32).max:
+            raise ValueError("`dx` is too small: 1 / dx is too large for a float32.")
+        bottom = self.depth if self.constant_below is None else self.constant_below
+        coldest = self.surface_temperature - self.temperature_gradient * bottom
+        if abs(coldest) > np.finfo(np.float32).max:
+            raise ValueError(
+                "`temperature_gradient` gives a temperature too large for a float32."
+            )
         if abs(self.latitude) > 90:
             raise ValueError(
                 f"`latitude` must be between -90 and 90, got {self.latitude}."
             )
-        for name in ("hc", "temperature_gradient", "salinity"):
+        for name in ("hc", "temperature_gradient", "salinity", "shortwave"):
             if getattr(self, name) < 0:
                 raise ValueError(
                     f"`{name}` must not be negative, got {getattr(self, name)}."
@@ -249,11 +303,38 @@ class IdealizedBox:
                 f"`constant_below` must be between 0 and `depth` ({self.depth}), "
                 f"got {self.constant_below}."
             )
+        # refuses theta_s and theta_b as `Grid` does
+        compute_cs(0.0, self.theta_s, self.theta_b, UCLA_VSTRETCHING)
+        self._check_dates()
         if self.end_time <= self.start_time:
             raise ValueError(
                 f"`end_time` ({self.end_time}) must be after `start_time` "
                 f"({self.start_time})."
             )
+
+    def _check_dates(self):
+        """Refuse dates whose records or times datetime64[ns] cannot hold."""
+        reference = self.model_reference_date
+        if not _EARLIEST_RECORD <= reference <= _LATEST_RECORD:
+            raise ValueError(
+                f"`model_reference_date` must be between {_EARLIEST_RECORD} and "
+                f"{_LATEST_RECORD}, got {reference}."
+            )
+        # the surface records lie a day outside the window
+        first = max(_EARLIEST_RECORD, reference - _LONGEST_SPAN) + _RECORD_MARGIN
+        last = min(_LATEST_RECORD, reference + _LONGEST_SPAN) - _RECORD_MARGIN
+        for name in ("start_time", "end_time"):
+            value = getattr(self, name)
+            if not first <= value <= last:
+                raise ValueError(
+                    f"`{name}` must be between {first} and {last} for the model "
+                    f"reference date {reference}, got {value}."
+                )
+
+    @cached_property
+    def _grid(self) -> Grid:
+        """A `Grid` filled by hand, kept private: it cannot do all a `Grid` can."""
+        return self._make_grid()
 
     def _make_grid(self) -> Grid:
         """Build a `Grid` whose points all lie at one position.
@@ -305,7 +386,7 @@ class IdealizedBox:
         return grid
 
     def _make_initial_conditions(self) -> xr.Dataset:
-        depth = compute_depth_coordinates(self.grid.ds, depth_type="layer").transpose(
+        depth = compute_depth_coordinates(self.grid_ds, depth_type="layer").transpose(
             "s_rho", "eta_rho", "xi_rho"
         )
         floor = self.depth if self.constant_below is None else self.constant_below
@@ -327,14 +408,14 @@ class IdealizedBox:
         metadata = get_variable_metadata()
         ds = xr.Dataset()
         for name, (dims, value) in layout.items():
-            shape = (1, *(self.grid.ds.sizes[dim] for dim in dims))
+            shape = (1, *(self.grid_ds.sizes[dim] for dim in dims))
             ds[name] = (
                 ("ocean_time", *dims),
                 np.broadcast_to(value, shape).astype(np.float32),
                 {key: metadata[name][key] for key in ("long_name", "units")},
             )
-        ds["Cs_r"] = self.grid.ds["Cs_r"]
-        ds["Cs_w"] = self.grid.ds["Cs_w"]
+        ds["Cs_r"] = self.grid_ds["Cs_r"]
+        ds["Cs_w"] = self.grid_ds["Cs_w"]
 
         seconds = (self.start_time - self.model_reference_date).total_seconds()
         ds = ds.assign_coords(
@@ -356,7 +437,7 @@ class IdealizedBox:
         ds.attrs = {
             **self._global_attrs("initial conditions"),
             "ini_time": str(self.start_time),
-            **{key: self.grid.ds.attrs[key] for key in ("theta_s", "theta_b", "hc")},
+            **{key: self.grid_ds.attrs[key] for key in ("theta_s", "theta_b", "hc")},
         }
         return ds
 
@@ -372,14 +453,14 @@ class IdealizedBox:
         }
 
         ds = xr.Dataset()
-        for name, (time, dims, argument, units, long_name) in _SURFACE_FLUXES.items():
-            ds = ds.assign_coords({time: (time, days, time_attrs)})
-            shape = (len(times), *(self.grid.ds.sizes[dim] for dim in dims))
+        for name, flux in _surface_fluxes().items():
+            ds = ds.assign_coords({flux.time: (flux.time, days, time_attrs)})
+            shape = (len(times), *(self.grid_ds.sizes[dim] for dim in flux.dims))
             # float64, so that the file holds the number given
             ds[name] = (
-                (time, *dims),
-                np.full(shape, getattr(self, argument), dtype=np.float64),
-                {"long_name": long_name, "units": units},
+                (flux.time, *flux.dims),
+                np.full(shape, getattr(self, flux.argument), dtype=np.float64),
+                {"long_name": flux.long_name, "units": flux.units},
             )
 
         ds.attrs = {
@@ -430,7 +511,7 @@ class IdealizedBox:
         directory.mkdir(parents=True, exist_ok=True)
         # copies, because saving sets encodings on the datasets it is given
         datasets = [
-            self.grid.ds.copy(),
+            self.grid_ds.copy(),
             self.initial_conditions_ds.copy(),
             self.surface_forcing_ds.copy(),
         ]

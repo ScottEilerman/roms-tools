@@ -1,5 +1,5 @@
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import numpy as np
@@ -63,7 +63,7 @@ def test_temperature_falls_to_the_bottom_without_constant_below():
 
 
 def test_interface_depths(box):
-    depth = -box.grid.ds["Cs_w"] * 4000.0 - 300.0 * box.grid.ds["sigma_w"]
+    depth = -box.grid_ds["Cs_w"] * 4000.0 - 300.0 * box.grid_ds["sigma_w"]
     depth = depth * 4000.0 / 4300.0
     found = sorted(float(z) for z in depth if 30 < z < 70)
     assert found == pytest.approx(
@@ -72,7 +72,7 @@ def test_interface_depths(box):
 
 
 def test_every_field_is_horizontally_uniform(box):
-    for ds in (box.grid.ds, box.initial_conditions_ds, box.surface_forcing_ds):
+    for ds in (box.grid_ds, box.initial_conditions_ds, box.surface_forcing_ds):
         for name, var in ds.variables.items():
             horizontal = [d for d in var.dims if d.startswith(("eta_", "xi_"))]
             if horizontal:
@@ -81,7 +81,7 @@ def test_every_field_is_horizontally_uniform(box):
 
 
 def test_grid_values(box):
-    ds = box.grid.ds
+    ds = box.grid_ds
     assert ds.sizes["xi_rho"] == 5
     assert ds.sizes["eta_rho"] == 4
     np.testing.assert_array_equal(ds["pm"], 1 / 9000.0)
@@ -155,7 +155,7 @@ def test_files_read_back_equal_the_datasets(box, tmp_path):
         "box_initial_conditions.nc",
         "box_surface_forcing.nc",
     ]
-    datasets = [box.grid.ds, box.initial_conditions_ds, box.surface_forcing_ds]
+    datasets = [box.grid_ds, box.initial_conditions_ds, box.surface_forcing_ds]
     for path, ds in zip(paths, datasets):
         with xr.open_dataset(path, decode_times=False, decode_timedelta=False) as back:
             for name in ds.variables:
@@ -211,8 +211,8 @@ def test_initial_file_is_laid_out_as_initial_conditions_writes_it(box):
         "bottom_fill_blend_m",
     }
     # the grid file likewise
-    assert _layout(box.grid.ds, ()) == _layout(real.grid.ds, ())
-    assert set(real.grid.ds.attrs) - set(box.grid.ds.attrs) == {
+    assert _layout(box.grid_ds, ()) == _layout(real.grid.ds, ())
+    assert set(real.grid.ds.attrs) - set(box.grid_ds.attrs) == {
         "close_narrow_channels",
         "topography_source_name",
         "hmin",
@@ -256,6 +256,13 @@ def test_date_forms(value):
         ({"hc": -300.0}, "`hc`"),
         ({"heat_flux": float("nan")}, "`heat_flux`"),
         ({"shortwave": None}, "`shortwave`"),
+        ({"shortwave": -1.0}, "`shortwave` must not be negative"),
+        # what float32 cannot hold
+        ({"salinity": 1e39}, "`salinity` is too large"),
+        ({"heat_flux": -1e39}, "`heat_flux` is too large"),
+        ({"dx": 10**400}, "`dx` is too large"),
+        ({"dx": 1e-39}, "`dx` is too small"),
+        ({"temperature_gradient": 1e38}, "`temperature_gradient` gives"),
         # refused by the code that Grid uses
         ({"theta_s": 11.0}, "theta_s must be between"),
         ({"theta_b": 0.0}, "theta_b must be between"),
@@ -287,3 +294,110 @@ def test_save_refuses_names(box, tmp_path, names, message):
     with pytest.raises(ValueError, match=message):
         box.save(tmp_path, **names)
     assert not list(tmp_path.iterdir())
+
+
+# with the reference date 2000-01-01, the window may run from 1707-09-24, which is
+# 106751 days (the range of timedelta64[ns]) before it and a day more, to
+# 2262-04-10, a day inside the range of datetime64[ns]
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"start_time": "1707-09-24"},
+        {"end_time": "2262-04-10"},
+    ],
+)
+def test_dates_at_the_limits_are_written(changes):
+    box = make(**changes)
+
+    time = box.surface_forcing_ds["shf_time"].values
+    reference = datetime(2000, 1, 1)
+    day = timedelta(days=1)
+    assert time.tolist() == [
+        (box.start_time - day - reference) / day,
+        (box.end_time + day - reference) / day,
+    ]
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        ({"start_time": "1707-09-23"}, "`start_time` must be between 1707-09-24"),
+        ({"end_time": "2262-04-11"}, "`end_time` must be between .* 2262-04-10"),
+        ({"start_time": "1600-01-01"}, "`start_time` must be between"),
+        ({"end_time": "2300-01-01"}, "`end_time` must be between"),
+        ({"start_time": "0001-01-01"}, "`start_time` must be between"),
+        ({"end_time": "9999-12-31"}, "`end_time` must be between"),
+        ({"start_time": "0001-01-01T00:00:00+01:00"}, "`start_time` is out of range"),
+        ({"model_reference_date": "0001-01-01"}, "`model_reference_date` must be"),
+        ({"model_reference_date": "9999-12-31"}, "`model_reference_date` must be"),
+    ],
+)
+def test_dates_beyond_the_limits_are_refused(changes, message):
+    with pytest.raises(ValueError, match=message):
+        make(**changes)
+
+
+def test_days_long_before_the_reference_date():
+    box = make(start_time="1710-01-01", end_time="1710-01-02")
+
+    # 1709-12-31 and 1710-01-03, counted from 2000-01-01
+    np.testing.assert_array_equal(
+        box.surface_forcing_ds["sms_time"], [-105921, -105918]
+    )
+
+
+def test_the_constructor_makes_no_field(monkeypatch):
+    def fail(self):
+        raise AssertionError("made a field")
+
+    for name in ("_make_grid", "_make_initial_conditions", "_make_surface_forcing"):
+        monkeypatch.setattr(IdealizedBox, name, fail)
+
+    box = make()
+
+    assert not hasattr(box, "grid")
+    with pytest.raises(AssertionError, match="made a field"):
+        _ = box.grid_ds
+
+
+def test_swrad_is_described_by_the_variable_metadata(monkeypatch):
+    monkeypatch.setattr(
+        "roms_tools.setup.idealized_box.get_variable_metadata",
+        lambda: {"swrad": {"long_name": "from the metadata", "units": "its units"}},
+    )
+
+    swrad = make().surface_forcing_ds["swrad"]
+
+    assert swrad.attrs == {"long_name": "from the metadata", "units": "its units"}
+
+
+def test_surface_units(box):
+    ds = box.surface_forcing_ds
+
+    assert {name: ds[name].attrs["units"] for name in ds.variables} == {
+        "sustr": "N/m^2",
+        "svstr": "N/m^2",
+        "shflux": "W/m^2",
+        "swflux": "cm/day",
+        "swrad": "W/m^2",
+        "sms_time": "days",
+        "shf_time": "days",
+        "swf_time": "days",
+        "srf_time": "days",
+    }
+
+
+def test_stretching_curves_of_the_initial_file(box):
+    def stretching(s):
+        # Shchepetkin's curve with theta_s = 5 and theta_b = 2
+        c = (1 - np.cosh(5.0 * s)) / (np.cosh(5.0) - 1)
+        return (np.exp(2.0 * c) - 1) / (1 - np.exp(-2.0))
+
+    ds = box.initial_conditions_ds
+
+    np.testing.assert_allclose(
+        ds["Cs_r"], stretching((np.arange(1, 101) - 100.5) / 100), rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        ds["Cs_w"], stretching((np.arange(101) - 100) / 100), rtol=1e-6
+    )
