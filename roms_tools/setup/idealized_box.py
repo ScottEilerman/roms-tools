@@ -30,6 +30,8 @@ _LATEST_RECORD = datetime(2262, 4, 11)
 _LONGEST_SPAN = timedelta(days=106751)
 _RECORD_MARGIN = timedelta(days=1)
 
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
 
 class _Flux(NamedTuple):
     """How one surface flux is written."""
@@ -105,7 +107,7 @@ def _to_datetime(name: str, value: Any) -> datetime:
     raise ValueError(f"`{name}` must be a date, got {value!r}.")
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class IdealizedBox:
     """The input files of a flat box that is uniform in the horizontal.
 
@@ -115,8 +117,10 @@ class IdealizedBox:
     fluxes. The files hold `nx` + 2 by `ny` + 2 rho-points.
 
     The constructor checks the arguments; `grid_ds`, `initial_conditions_ds` and
-    `surface_forcing_ds` are made when first used. For a `Grid` object, save the box
-    and open the grid file with ``Grid(filename=...)``. There is no YAML round trip.
+    `surface_forcing_ds` are made when first used. A box cannot be changed: make
+    another one, for example with ``dataclasses.replace``. For a `Grid` object, save
+    the box and open the grid file with ``Grid(filename=...)``. There is no YAML round
+    trip.
 
     The ocean model may need a least number of cells in each direction
     (roms-marbl-gpu: 6 in each tile), so a single column is a uniform box of that
@@ -220,7 +224,7 @@ class IdealizedBox:
 
     def __post_init__(self):
         for name in ("start_time", "end_time", "model_reference_date"):
-            setattr(self, name, _to_datetime(name, getattr(self, name)))
+            object.__setattr__(self, name, _to_datetime(name, getattr(self, name)))
         self._input_checks()
 
     @cached_property
@@ -245,6 +249,8 @@ class IdealizedBox:
                 raise ValueError(
                     f"`{name}` must be an integer of at least 1, got {value!r}."
                 )
+            if value > np.iinfo(np.int32).max:
+                raise ValueError(f"`{name}` is too large for an int32.")
 
         numbers = [
             "dx",
@@ -265,13 +271,14 @@ class IdealizedBox:
             value = getattr(self, name)
             try:
                 finite = is_finite_number(value)
-                too_large = finite and abs(value) > np.finfo(np.float32).max
+                too_large = finite and abs(value) > _FLOAT32_MAX
             except OverflowError:  # an int beyond a float
                 finite = too_large = True
             if not finite:
                 raise ValueError(f"`{name}` must be a finite number, got {value!r}.")
             if too_large:
                 raise ValueError(f"`{name}` is too large for a float32.")
+            object.__setattr__(self, name, float(value))
 
         for name in ("dx", "depth"):
             if getattr(self, name) <= 0:
@@ -279,11 +286,11 @@ class IdealizedBox:
                     f"`{name}` must be above 0, got {getattr(self, name)}."
                 )
         # the grid file holds 1 / dx, and the initial file the temperature at depth
-        if 1 / self.dx > np.finfo(np.float32).max:
+        if 1 / self.dx > _FLOAT32_MAX:
             raise ValueError("`dx` is too small: 1 / dx is too large for a float32.")
         bottom = self.depth if self.constant_below is None else self.constant_below
         coldest = self.surface_temperature - self.temperature_gradient * bottom
-        if abs(coldest) > np.finfo(np.float32).max:
+        if abs(coldest) > _FLOAT32_MAX:
             raise ValueError(
                 "`temperature_gradient` gives a temperature too large for a float32."
             )

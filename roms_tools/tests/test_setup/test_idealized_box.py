@@ -1,4 +1,5 @@
 import logging
+from dataclasses import FrozenInstanceError, replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -403,3 +404,30 @@ def test_stretching_curves_of_the_initial_file(box):
     np.testing.assert_allclose(
         ds["Cs_w"], stretching((np.arange(101) - 100) / 100), rtol=1e-6
     )
+
+
+def test_a_box_cannot_be_changed():
+    """Fields made on first use would not follow a change, nor would it be checked."""
+    box = make(heat_flux=-75.0)
+    with pytest.raises(FrozenInstanceError):
+        box.heat_flux = -500.0
+    np.testing.assert_array_equal(box.surface_forcing_ds["shflux"], -75.0)
+
+    other = replace(box, heat_flux=-500.0)
+    np.testing.assert_array_equal(other.surface_forcing_ds["shflux"], -500.0)
+    with pytest.raises(ValueError, match="`dx` must be above 0"):
+        replace(box, dx=-9000.0)
+
+
+def test_a_number_beyond_int64_is_written(tmp_path):
+    """YAML gives a Python int, which netCDF attributes cannot hold beyond 64 bits."""
+    longitude = 360 * 10**18
+    paths = make(longitude=longitude).save(tmp_path)
+    with xr.open_dataset(paths[0]) as ds:
+        assert ds.attrs["center_lon"] == 3.6e20
+
+
+@pytest.mark.parametrize("name", ["nx", "ny", "N"])
+def test_counts_beyond_int32_are_refused(name):
+    with pytest.raises(ValueError, match=f"`{name}` is too large"):
+        make(**{name: 2**31})
