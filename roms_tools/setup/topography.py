@@ -204,11 +204,7 @@ def add_topography(
                 f"Deepening the named passages: {time.time() - start_time:.3f} seconds"
             )
 
-    ds["h"] = h
-    ds["h"].attrs = {
-        "long_name": "Bathymetry at rho-points",
-        "units": "meter",
-    }
+    set_bathymetry(ds, h)
 
     # Record what the passages did
     ds.attrs.pop(PASSAGES_ATTR, None)
@@ -225,6 +221,15 @@ def add_topography(
     ds = _add_topography_metadata(ds, topography_source, smooth_factor, hmin, rmax)
 
     return ds
+
+
+def set_bathymetry(ds: xr.Dataset, h: xr.DataArray) -> None:
+    """Store the depth at rho-points in the grid dataset, with its attributes."""
+    ds["h"] = h
+    ds["h"].attrs = {
+        "long_name": "Bathymetry at rho-points",
+        "units": "meter",
+    }
 
 
 def _get_topography_data(source):
