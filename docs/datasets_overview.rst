@@ -66,7 +66,7 @@ ROMS-Tools relies on several external datasets. Some are accessed automatically;
    * - RIVR2O
      - River Forcing (BGC tracers)
      - Yes
-     - `Zenodo <https://zenodo.org/records/14032712>`_
+     - `Zenodo <https://zenodo.org/records/14889524>`_
    * - River tracer defaults
      - River Forcing (BGC fill values)
      - No (auto-downloaded)
@@ -698,7 +698,7 @@ Global annual river biogeochemical export fields on a regular lat/lon grid (~0.5
 
 :Coverage: 1903–2024
 :Required for: River Forcing (BGC tracers; optional)
-:Available at: `Zenodo <https://zenodo.org/records/14032712>`_
+:Available at: `Zenodo <https://zenodo.org/records/14889524>`_
 
 .. dropdown:: Required fields (per yearly file)
 
