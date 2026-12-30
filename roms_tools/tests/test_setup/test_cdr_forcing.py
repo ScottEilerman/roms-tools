@@ -1232,6 +1232,23 @@ class TestTotalsFromDataset:
         totals = cdr.compute_total_cdr_source(dt=2.5 * 86400)
         assert totals.loc["r0", "DIC"] == pytest.approx(sum(rates) * 2.5 * 86400)
 
+    @pytest.mark.parametrize("release_type", ["volume", "tracer"])
+    def test_step_releases_with_different_times_keep_their_amounts(self, release_type):
+        """Releases that start and stop on different days share one time axis, and
+        each still carries the amount asked for.
+        """
+        cdr = self.forcing(
+            release_type,
+            ([0, 2], [1.0, 0.0], [3.0, 3.0]),
+            ([3, 5], [1.0, 0.0], [3.0, 3.0]),
+            ([6, 8], [1.0, 0.0], [3.0, 3.0]),
+            time_interpolation=False,
+        )
+        totals = cdr.compute_total_cdr_source(dt=86400)
+        amount = 2 * 86400 * (3.0 if release_type == "volume" else 1.0)
+        for name in ["r0", "r1", "r2"]:
+            assert totals.loc[name, "DIC"] == pytest.approx(amount)
+
     def test_reads_the_dataset_not_the_releases(self):
         """A dataset that does not hold the release's amount shows in the totals."""
         cdr = self.forcing(
