@@ -1182,11 +1182,12 @@ class CDRForcing(BaseModel):
         """
         Compute integrated tracer quantities for all releases and return a DataFrame.
 
-        The totals are those of :attr:`ds`, as ROMS reads it: its records are
-        interpolated or held (the releases' ``time_interpolation``) at each ROMS
-        time stamp, and that value applies over the whole time step. For volume
-        releases the volume flux and the concentration are read separately and
-        then multiplied.
+        The totals are those of :attr:`ds`: its records are interpolated or held
+        (the releases' ``time_interpolation``) at the start of each ROMS time step,
+        and that value applies over the whole step. ROMS reads them at the middle
+        of the step, so the totals can differ slightly from what ROMS adds where a
+        flux changes within a step. For volume releases the volume flux and the
+        concentration are read separately and then multiplied, as in ROMS.
 
         Parameters
         ----------
