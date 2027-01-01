@@ -1,14 +1,16 @@
 import importlib.metadata
 import itertools
 import logging
+import math
 import time
 import typing
 import warnings
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, fields, is_dataclass
 from datetime import datetime
 from enum import StrEnum
+from numbers import Real
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
@@ -3221,6 +3223,86 @@ def build_bgc_companions(
             kwargs["bgc_interpolation_method"] = item["bgc_interpolation_method"]
         companions.append(source_cls(**kwargs))
     return companions
+
+
+def is_finite_number(value: Any) -> bool:
+    """Whether a value is a real number, not True or False, NaN or infinite."""
+    return (
+        isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+    )
+
+
+def check_named_mappings(
+    value: Any,
+    option: str,
+    noun: str,
+    keys: Sequence[str],
+    optional: Sequence[str] = (),
+) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    """Check an option that is a list of mappings, each with a name of its own.
+
+    Parameters
+    ----------
+    value : list of dict or None
+        The option. None holds nothing.
+    option : str
+        Name of the option, for the messages.
+    noun : str
+        What a mapping describes, for the messages.
+    keys : sequence of str
+        The keys that each mapping has, "name" among them.
+    optional : sequence of str, optional
+        The keys that a mapping may have besides these.
+
+    Yields
+    ------
+    str
+        The place and the name of a mapping, to begin a message about it.
+    Mapping
+        The mapping, with no other keys than these. Only the name is checked.
+
+    Raises
+    ------
+    ValueError
+        If the option is anything else.
+    """
+    if value is None:
+        return
+    key_list = ", ".join(keys)
+    if optional:
+        key_list += f" and, optionally, {', '.join(optional)}"
+    if not isinstance(value, list | tuple):
+        raise ValueError(
+            f"`{option}` must be a list of {noun}s, each a mapping with the keys "
+            f"{key_list}; got {value!r}."
+        )
+    names: set[str] = set()
+    for i, item in enumerate(value):
+        where = f"{option}[{i}]"
+        if not isinstance(item, Mapping):
+            raise ValueError(
+                f"{where} must be a mapping with the keys {key_list}; got {item!r}."
+            )
+        name = item.get("name")
+        if name is not None:
+            where += f" ({name!r})"
+
+        missing = [key for key in keys if key not in item]
+        if missing:
+            raise ValueError(f"{where} lacks {', '.join(missing)}.")
+        extra = [str(key) for key in item if key not in (*keys, *optional)]
+        if extra:
+            raise ValueError(
+                f"{where} has unknown keys: {', '.join(extra)}. The keys are "
+                f"{key_list}."
+            )
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{where}: `name` must be non-empty text.")
+        if name in names:
+            raise ValueError(f"{where}: another {noun} has the same name.")
+        names.add(name)
+        yield where, item
 
 
 def serialize_grid(grid_obj: Any) -> dict[str, Any]:

@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from roms_tools.setup.utils import (
     build_kdtree_from_latlon,
     calendar_midmonth_dates,
     check_and_set_boundaries,
+    check_named_mappings,
     compute_in_situ_density,
     compute_mld,
     compute_potential_density,
@@ -27,6 +29,7 @@ from roms_tools.setup.utils import (
     get_target_coords,
     in_situ_temperature,
     interpolate_dynamic_bgc_by_calendar_year,
+    is_finite_number,
     materialize_before_check,
     month_to_time_index,
     nan_check,
@@ -1951,3 +1954,69 @@ def test_in_situ_temperature_declares_the_dtype_it_returns():
     lazy = in_situ_temperature(theta.chunk(), *args)
     assert lazy.dtype == lazy.compute().dtype == np.float64
     assert in_situ_temperature(theta, *args).dtype == np.float64
+
+
+@pytest.mark.parametrize("value", [0, -3, 2.5, np.float32(1.5), np.int64(7)])
+def test_is_finite_number_accepts_real_numbers(value):
+    assert is_finite_number(value)
+
+
+@pytest.mark.parametrize(
+    "value", [True, False, np.nan, np.inf, -np.inf, "1", None, [1.0], 1 + 0j]
+)
+def test_is_finite_number_refuses_everything_else(value):
+    assert not is_finite_number(value)
+
+
+def _check_areas(value, optional=()):
+    """Run ``check_named_mappings``, which checks only as it is iterated."""
+    return list(check_named_mappings(value, "areas", "area", ("name", "lon"), optional))
+
+
+@pytest.mark.parametrize("value", [None, [], ()])
+def test_check_named_mappings_of_nothing(value):
+    assert _check_areas(value) == []
+
+
+def test_check_named_mappings_yields_place_and_mapping():
+    first = {"name": "A", "lon": 1}
+    second = {"name": "B", "lon": 2, "depth": 3}
+
+    assert _check_areas((first, second), optional=("depth",)) == [
+        ("areas[0] ('A')", first),
+        ("areas[1] ('B')", second),
+    ]
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        (
+            {"name": "A", "lon": 1},
+            "`areas` must be a list of areas, each a mapping with the keys name, lon; ",
+        ),
+        (["A"], "areas[0] must be a mapping with the keys name, lon; got 'A'."),
+        ([{"name": "A"}], "areas[0] ('A') lacks lon."),
+        ([{"lon": 1}], "areas[0] lacks name."),
+        (
+            [{"name": "A", "lon": 1, "lat": 2}],
+            "areas[0] ('A') has unknown keys: lat. The keys are name, lon.",
+        ),
+        ([{"name": " ", "lon": 1}], "areas[0] (' '): `name` must be non-empty text."),
+        ([{"name": 5, "lon": 1}], "areas[0] (5): `name` must be non-empty text."),
+        (
+            [{"name": "A", "lon": 1}, {"name": "A", "lon": 2}],
+            "areas[1] ('A'): another area has the same name.",
+        ),
+    ],
+)
+def test_check_named_mappings_refuses(value, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        _check_areas(value)
+
+
+def test_check_named_mappings_names_the_optional_keys():
+    message = "The keys are name, lon and, optionally, depth, width."
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        _check_areas([{"name": "A", "lon": 1, "lat": 2}], optional=("depth", "width"))
