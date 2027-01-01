@@ -1220,8 +1220,10 @@ def test_closed_areas_with_filename_raises(grid_with_closed_areas, tmp_path):
     path = tmp_path / "grid.nc"
     grid_with_closed_areas.save(path)
 
-    with pytest.raises(ValueError, match="cannot be combined with `filename`"):
+    with pytest.raises(ValueError, match="cannot be combined with `filename`") as err:
         Grid(filename=path, closed_areas=[GIBRALTAR])
+    assert "pass `mask_shapefile` too" in str(err.value)
+    assert "edited by hand is lost" in str(err.value)
 
     # an empty list asks for nothing
     loaded = Grid(filename=path, closed_areas=[])
@@ -1255,6 +1257,44 @@ def test_closed_areas_of_an_external_grid_file_in_yaml(tmp_path):
     saved.update_mask(closed_areas=[])
     with pytest.raises(ValueError, match="Save the grid with `save`"):
         saved.to_yaml(tmp_path / "opened.yaml")
+
+
+def test_closed_areas_of_a_sea_larger_than_the_ocean():
+    """The largest water body stays, so here the ocean is filled, and recorded."""
+    kwargs = {**CLOSED_AREAS_GRID, "nx": 60, "ny": 30, "size_x": 1800}
+    kwargs.update(size_y=700, center_lon=0, center_lat=37)
+    strait = {"name": "Strait", "lon": [-5.9, -5.3], "lat": [35.5, 36.5]}
+    without = Grid(**kwargs)
+    grid = Grid(**kwargs, closed_areas=[strait])
+
+    def atlantic(ds):
+        lon = (ds.lon_rho + 180) % 360 - 180
+        return int(ds.mask_rho.where(lon < -6, 0).sum())
+
+    assert atlantic(without.ds) > 0
+    assert atlantic(grid.ds) == 0
+    assert grid.ds.mask_rho.any()
+    (basin,) = json.loads(grid.ds.attrs["closed_areas_filled_basins"])
+    # the record is made before the outermost cells are copied from their neighbors
+    assert basin["cells"] == pytest.approx(atlantic(without.ds), abs=2)
+    assert basin["lon"] - 360 < -6
+
+
+@pytest.mark.parametrize("closed_areas", [None, [GIBRALTAR]])
+def test_yaml_of_an_external_grid_whose_file_is_gone(tmp_path, caplog, closed_areas):
+    """Closed areas that cannot be compared with the file are named in a warning."""
+    external = tmp_path / "external.nc"
+    ds = Grid(**CLOSED_AREAS_GRID).ds.copy()
+    del ds.attrs["size_x"]
+    ds.to_netcdf(external)
+    grid = Grid(filename=external)
+    grid.update_mask(closed_areas=closed_areas)
+    external.unlink()
+
+    with caplog.at_level(logging.WARNING):
+        grid.to_yaml(tmp_path / "grid.yaml")
+
+    assert ("cannot be compared" in caplog.text) == (closed_areas is not None)
 
 
 def test_add_mask_shapefile_without_land_in_domain(tmp_path):

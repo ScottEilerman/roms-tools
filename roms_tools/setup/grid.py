@@ -129,6 +129,9 @@ class Grid:
         Every cell whose rho-point lies in an area or on its edge becomes land, before
         narrow channels are closed and enclosed basins are filled. The fill keeps only
         the largest water body, so a sea that a closed strait cuts off becomes land too.
+        If that sea is larger than the ocean left in the domain, the sea stays and the
+        ocean becomes land, without a warning. Check the mask with `plot`, and the record
+        "closed_areas_filled_basins", which then lists the ocean.
         At the edge of the grid, let an area reach beyond it: water left open along the
         outermost cells still joins the two sides when basins are filled, so the sea
         stays water.
@@ -136,10 +139,13 @@ class Grid:
         An area without any water raises an error. Areas may overlap; a cell in two of
         them counts for the first. The number of cells each area closed, and the water
         bodies cut off, are recorded in the global attributes "closed_areas" and
-        "closed_areas_filled_basins" of the grid dataset, as JSON text.
+        "closed_areas_filled_basins" of the grid dataset, as JSON text. Both the check
+        and the count take water as the coastline gives it, before lakes are filled.
 
         The default is None, which closes nothing, as does an empty list. Not accepted
-        together with `filename`: use `update_mask` on the loaded grid.
+        together with `filename`: use `update_mask` on the loaded grid. That makes the
+        mask anew from the coastline, so pass `mask_shapefile` too if the grid was made
+        with one. A mask edited by hand is lost.
     hmin : float, optional
        The minimum ocean depth (in meters). The default is 5.0.
     N : int, optional
@@ -245,7 +251,9 @@ class Grid:
                 raise ValueError(
                     "`closed_areas` cannot be combined with `filename`: the mask is read "
                     "from the file. Load the grid without it, then call "
-                    "`update_mask(closed_areas=...)`."
+                    "`update_mask(closed_areas=...)`. That makes the mask anew from the "
+                    "coastline: pass `mask_shapefile` too if the grid was made with one. "
+                    "A mask edited by hand is lost."
                 )
 
             loaded = type(self)._from_file(
@@ -1183,6 +1191,12 @@ class Grid:
                         "`closed_areas`. Save the grid with `save`, load the new file "
                         "with `Grid(filename=...)`, and use that grid."
                     )
+            elif self.closed_areas:
+                logging.warning(
+                    f"The grid file {data['filename']} is missing, so the grid's "
+                    "`closed_areas` cannot be compared with it. Only the file name is "
+                    "recorded, not the closed areas."
+                )
             data = {"filename": os.path.abspath(data["filename"])}
         elif "filename" in data:
             del data["filename"]

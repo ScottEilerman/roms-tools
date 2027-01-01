@@ -40,7 +40,7 @@ The mask is generated via the following steps:
 
 3. **Closing Narrow Channels** (optional): With `close_narrow_channels`, water channels that are one grid cell wide become land.
 
-4. **Filling Enclosed Basins**: The mask is modified by filling enclosed basins with land. Only the largest water body remains, so closing a strait in step 2 also removes the sea behind it.
+4. **Filling Enclosed Basins**: The mask is modified by filling enclosed basins with land. Only the largest water body remains, so closing a strait in step 2 also removes the sea behind it. If that sea is larger than the ocean left in the domain, the sea stays and the ocean becomes land, without a warning. Check the mask with `Grid.plot` and the record `closed_areas_filled_basins`, which then lists the ocean.
 
 ## Topography
 

@@ -66,17 +66,23 @@ def add_mask(
         With ``closed_areas``, two global attributes hold the result as JSON text:
 
         - "closed_areas": the areas in the order given, each with its ``name``, ``lon``,
-          ``lat`` and ``cells_closed``, the number of cells it turned from water to land.
-          A cell in two areas counts for the first.
+          ``lat`` and ``cells_closed``, the number of its cells that the coastline left
+          as water. This is counted before step 4, so it includes lakes, which would
+          become land anyway. A cell in two areas counts for the first.
         - "closed_areas_filled_basins": the water bodies that the closures cut off from
           the ocean and step 4 then filled, largest first, each with its number of
           ``cells`` and the ``lon`` and ``lat`` of one of its cells, far from its edges.
           Water that step 4 fills without the closures too, such as lakes, is not listed.
 
+        Step 4 keeps only the largest water body. If a closed sea is larger than the
+        ocean left in the domain, the sea stays, the ocean becomes land, and
+        "closed_areas_filled_basins" lists the ocean. There is no warning.
+
     Raises
     ------
     ValueError
-        If ``closed_areas`` is malformed, if one of its areas holds no water, or if they
+        If ``closed_areas`` is malformed, if the coastline leaves no water in one of its
+        areas (a lake counts as water), or if they
         leave nothing of the ocean that the grid has without them. ``ds`` is then
         unchanged.
     """

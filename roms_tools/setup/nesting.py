@@ -44,10 +44,13 @@ def align_grids(
     the following steps:
 
        1. Adjusts the child mask to ensure consistency with the parent mask. The child
-          grid's ``closed_areas`` stay closed, and so does the water they cut off, where
-          the parent has water. The parent grid's ``closed_areas`` do not apply to the
-          child grid, and a warning names those where the child has water: give them to
-          both grids if both should be closed.
+          grid's ``closed_areas`` stay closed. A sea that they cut off stays land too,
+          even where the parent grid has water there. The parent grid's
+          ``closed_areas`` do not apply to the child grid, and a warning names those
+          where the child has water: give them to both grids if both should be closed.
+          The records of the child's closures in its attributes ("closed_areas" and
+          "closed_areas_filled_basins") are not updated: they describe the child before
+          the alignment.
        2. Recomputes the coarse mask and the u- and v-point masks (``mask_coarse``,
           ``mask_u`` and ``mask_v``) from the new ``mask_rho``.
 
