@@ -503,6 +503,32 @@ def test_extra_row_does_not_change_the_weights(source_kind, target_kind, extrap_
     np.testing.assert_array_equal(_dense(built), _dense(plain))
 
 
+@requires_xesmf
+def test_extrapolation_kwargs_reach_the_weights():
+    from roms_tools.regrid import _build_bilinear_regridder
+
+    source, target = _source(), _target("curvilinear")
+    for _ in range(50):
+        plain = xesmf.Regridder(
+            source,
+            target,
+            method="bilinear",
+            unmapped_to_nan=True,
+            extrap_method="inverse_dist",
+            extrap_num_src_pnts=3,
+            extrap_dist_exponent=1.0,
+        )
+        if not np.isnan(_dense(plain)).any():
+            break
+    built = _build_bilinear_regridder(
+        source, target, "inverse_dist", {"num_src_pnts": 3, "dist_exponent": 1.0}
+    )
+    default = _build_bilinear_regridder(source, target, "inverse_dist")
+
+    np.testing.assert_array_equal(_dense(built), _dense(plain))
+    assert not np.array_equal(_dense(built), _dense(default))
+
+
 def _fake_regridder(monkeypatch):
     """Stand in for ``xe.Regridder``: released xESMF rejects ``creep_fill``."""
     calls = []
