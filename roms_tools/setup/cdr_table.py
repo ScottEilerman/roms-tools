@@ -2,6 +2,7 @@
 
 import csv
 import math
+import numbers
 import re
 from collections import Counter
 from collections.abc import Mapping
@@ -136,28 +137,49 @@ def _select(
     """Return the rows that match every item of ``where``."""
     if not rows:
         raise ValueError("The release table has no rows.")
-    for column, value in where.items():
+    for column in where:
         if column not in columns:
             raise ValueError(
                 f"`where` names the column {column!r}, which the release table "
                 f"does not have. Its columns are {columns}."
             )
+        # Of all rows, so that the order of the columns in `where` does not matter
         blank = [number for number, cells in rows.items() if cells[column] is None]
         if blank:
             raise ValueError(
                 f"`where` cannot select by {column!r}: it is blank in row(s) "
                 f"{blank} of the release table."
             )
+    for column, value in where.items():
         found = sorted({str(cells[column]) for cells in rows.values()})
-        # as text, which is all that a CSV file has
-        wanted = str(_clean(value))
-        rows = {n: cells for n, cells in rows.items() if str(cells[column]) == wanted}
+        rows = {n: cells for n, cells in rows.items() if _matches(cells[column], value)}
         if not rows:
             raise ValueError(
                 f"No row of the release table has {column!r} equal to {value!r}. "
                 f"Values found: {found}."
             )
     return rows
+
+
+def _matches(cell: Any, wanted: Any) -> bool:
+    """Whether a cell has the value that ``where`` asks for.
+
+    A number matches the cells that are the same number, and text matches as text.
+    """
+    if isinstance(wanted, numbers.Real) and not isinstance(wanted, bool):
+        return _as_number(cell) == wanted
+    return str(cell) == str(_clean(wanted))
+
+
+def _as_number(value: Any) -> float | None:
+    """Read a value as a number; return ``None`` if it is not one."""
+    # float() reads True as 1, and "1_000" as 1000
+    if isinstance(value, bool | np.bool_) or "_" in str(value):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _build_release(number: int, cells: dict[str, Any]) -> TracerPerturbation:
@@ -212,12 +234,8 @@ def _build_release(number: int, cells: dict[str, Any]) -> TracerPerturbation:
 
 def _to_number(row: str, column: str, value: Any) -> float:
     """Convert a cell to a finite float."""
-    try:
-        # float() reads True as 1
-        number = math.nan if isinstance(value, bool | np.bool_) else float(value)
-    except (TypeError, ValueError):
-        number = math.nan
-    if not math.isfinite(number):
+    number = _as_number(value)
+    if number is None or not math.isfinite(number):
         raise ValueError(f"{row}: {column!r} is not a finite number: {value!r}.")
     return number
 

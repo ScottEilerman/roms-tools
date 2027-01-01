@@ -658,7 +658,12 @@ class CDRForcing(BaseModel):
         Any other column is ignored, but can be used in ``where``. Blank rows are
         skipped. Anything else that is missing, blank or not understood raises a
         ``ValueError`` that names the row or the release. Of the rows that ``where``
-        leaves out, only the number and layout of the cells is checked.
+        leaves out, only the number and layout of the cells and the columns that
+        ``where`` names are checked.
+
+        The row number in a message is the place in the table (the header is row
+        1), not the index label of a DataFrame. Give names as text: a DataFrame's
+        ``1.0`` becomes the name ``1``, and a CSV file's stays ``1.0``.
 
         Parameters
         ----------
@@ -671,9 +676,10 @@ class CDRForcing(BaseModel):
         where : mapping, optional
             Selects the rows of one run: ``{"run": "B"}`` reads only the rows with
             ``B`` in the column ``run``. With several columns, a row must match
-            all of them. Values are compared as text, so ``3`` and ``"3"`` are the
-            same, and ``"03"`` and ``"3.0"`` in a CSV file are not. The column must
-            have no blank cells. By default all rows are read.
+            all of them. A number matches the cells that are the same number:
+            ``3`` matches ``3``, ``3.0`` and ``03``. Text is compared as text, so
+            ``"3"`` does not match ``3.0`` or ``03`` in a CSV file. The columns
+            must have no blank cells. By default all rows are read.
         grid : Grid, optional
             Object representing the grid, used to check the release positions.
         model_reference_date : datetime, optional

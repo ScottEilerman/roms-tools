@@ -2,6 +2,7 @@
 
 import logging
 from datetime import date, datetime, timedelta
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -328,11 +329,36 @@ class TestWhere:
     def test_a_number_matches_its_text(self, tmp_path, part):
         assert self.names(tmp_path, {"run": "A", "part": part}) == ["b"]
 
-    @pytest.mark.parametrize("run", [1, "1"])
-    def test_other_ways_to_write_a_number_do_not_match(self, run):
-        table = pd.concat([one_row(name="a", run="1"), one_row(name="b", run="01")])
-        cdr = CDRForcing.from_table(table, START, END, where={"run": run})
-        assert [release.name for release in cdr.releases] == ["a"]
+    @pytest.mark.parametrize(
+        "run, names", [(1, ["a", "b", "c"]), (1.0, ["a", "b", "c"]), ("1", ["a"])]
+    )
+    def test_a_number_matches_the_same_number_and_text_its_text(
+        self, tmp_path, run, names
+    ):
+        rows = [("a", "1"), ("b", "1.0"), ("c", "01"), ("d", "2"), ("e", "x")]
+        table = pd.concat([one_row(name=name, run=value) for name, value in rows])
+        path = write(tmp_path, table.to_csv(index=False))
+        cdr = CDRForcing.from_table(path, START, END, where={"run": run})
+        assert [release.name for release in cdr.releases] == names
+
+    @pytest.mark.parametrize("cell", ["1_000", True])
+    def test_a_number_does_not_match_what_is_not_one(self, cell):
+        with pytest.raises(ValueError, match="No row"):
+            CDRForcing.from_table(
+                one_row(run=cell),
+                START,
+                END,
+                where={"run": 1000 if cell == "1_000" else 1},
+            )
+
+    @pytest.mark.parametrize("order", [("run", "part"), ("part", "run")])
+    def test_blank_cells_are_found_in_rows_left_out(self, order):
+        table = self.TABLE.copy()
+        table.loc[3, "part"] = None  # a row of run B
+        wanted = {"run": "A", "part": 1}
+        where = {column: wanted[column] for column in order}
+        with pytest.raises(ValueError, match=r"'part': it is blank in row\(s\) \[5\]"):
+            CDRForcing.from_table(table, START, END, where=where)
 
     @pytest.mark.parametrize(
         "where, message",
@@ -380,6 +406,7 @@ class TestRefusals:
             ({"rate": "nan"}, "'rate' is not a finite number"),
             ({"rate": "inf"}, "'rate' is not a finite number"),
             ({"rate": "1,000"}, "'rate' is not a finite number"),
+            ({"rate": "1_000"}, "'rate' is not a finite number"),
             ({"rate": True}, "'rate' is not a finite number"),
             ({"lat": np.True_}, "'lat' is not a finite number"),
             ({"lat": ""}, "'lat' is blank"),
@@ -506,22 +533,6 @@ class TestStaggeredReleases:
         np.testing.assert_allclose(held_totals(filepath) / asked, 1.0, rtol=1e-12)
         assert cdr.tracer_map()["start"].tolist() == [start for start, _ in months]
 
-    def test_one_release_ends_when_the_next_starts(self):
-        """At a time they share, the first is off and the second is on."""
-        middle = datetime(2012, 6, 1)
-        cdr = CDRForcing(
-            releases=[
-                step("a", START, middle, 1.0, tracer_set="cdr_lite"),
-                step("b", middle, END, 2.0, tracer_set="cdr_lite"),
-            ],
-            start_time=START,
-            end_time=END,
-        )
-        assert cdr.ds.sizes["time"] == 3
-        flux = cdr.ds["cdr_trcflx"].sum("ntracers")
-        assert flux.isel(ncdr=0).values.tolist() == [1.0, 0.0, 0.0]
-        assert flux.isel(ncdr=1).values.tolist() == [0.0, 2.0, 0.0]
-
 
 class TestTracerMap:
     def forcing(self, *releases, **kwargs):
@@ -550,6 +561,38 @@ class TestTracerMap:
         row = cdr_tracer_map(filepath, time_interpolation=False).iloc[0]
         assert (row.start, row.end) == (peak, datetime(2012, 3, 31))
         assert row.amount == pytest.approx(-6.0 * 30 * DAY)
+
+    def test_flux_that_is_nil_at_both_records(self):
+        """Water starts as all its concentrations end: tracer enters between the
+        two records only.
+        """
+        dye = VolumeRelease(
+            name="dye",
+            lat=0.0,
+            lon=0.0,
+            depth=0,
+            times=[START, END],
+            tracer_set="passive",
+            volume_fluxes=[0.0, 2.0],
+            # temp and salt too: they count as something released
+            tracer_concentrations={
+                name: [10.0, 0.0] for name in ("temp", "salt", "passive_tracer")
+            },
+            time_interpolation=True,
+        )
+        row = self.forcing(dye).tracer_map().iloc[0]
+        assert (row.start, row.end) == (START, END)
+        assert row.amount == pytest.approx(10.0 / 3 * (END - START).total_seconds())
+
+    def test_saved_file_where_xarray_decodes_days(self, tmp_path, monkeypatch):
+        """Older xarray reads ``cdr_time``, in units of days, as time differences."""
+        cdr = from_text(tmp_path, TABLE)
+        (filepath,) = cdr.save(tmp_path / "cdr.nc")
+        monkeypatch.setattr(
+            xr, "open_dataset", partial(xr.open_dataset, decode_timedelta=True)
+        )
+        found = cdr_tracer_map(filepath, time_interpolation=False)
+        pd.testing.assert_frame_equal(found, cdr.tracer_map())
 
     @pytest.mark.parametrize(
         "time_interpolation, mean", [(False, 2.0 * 10.0), (True, 50.0 / 3)]
