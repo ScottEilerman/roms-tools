@@ -593,7 +593,12 @@ def test_mapped_anchor_point(lat, lon, expected):
     from roms_tools.regrid import _mapped_anchor_point
 
     ds = xr.Dataset(coords={"lat": np.array(lat), "lon": np.array(lon)})
-    assert _mapped_anchor_point(ds) == expected
+    anchor = _mapped_anchor_point(ds)
+    if expected is None:
+        assert anchor is None
+    else:
+        # the center on the sphere is not quite the mean latitude
+        assert anchor == pytest.approx(expected, abs=0.01)
 
 
 @pytest.mark.parametrize(
@@ -611,6 +616,71 @@ def test_mapped_anchor_point_is_in_a_cell_with_four_valid_corners(
         {"mask": (("lon", "lat"), mask.T)},  # stored transposed
         coords={"lat": [0.0, 1.0], "lon": [10.0, 11.0, 12.0, 13.0]},
     )
-    assert _mapped_anchor_point(ds) == (0.5, expected_lon)
+    assert _mapped_anchor_point(ds) == pytest.approx((0.5, expected_lon), abs=0.01)
     ds["mask"] = ds["mask"] * 0
     assert _mapped_anchor_point(ds) is None
+
+
+@requires_xesmf
+@pytest.mark.parametrize("south", [-60.1, 0.0, 60.0])
+@pytest.mark.parametrize("width", [1.0, 10.0])
+def test_esmf_maps_the_anchor_point(south, width):
+    """Great circles bulge poleward: the mean latitude of a wide cell can be outside."""
+    from roms_tools.regrid import _mapped_anchor_point
+
+    source = xr.Dataset(
+        coords={"lat": south + 0.1 * np.arange(2), "lon": width * np.arange(2)}
+    )
+    lat, lon = _mapped_anchor_point(source)
+    point = xr.Dataset({"lat": (("y", "x"), [[lat]]), "lon": (("y", "x"), [[lon]])})
+
+    plain = xesmf.Regridder(source, point, method="bilinear", unmapped_to_nan=True)
+
+    assert _dense(plain).sum() == pytest.approx(1)
+
+
+def _without_extrapolation(monkeypatch):
+    """Make ``xe.Regridder`` lose every point that it should extrapolate."""
+    real = xesmf.Regridder
+
+    def losing(ds_in, ds_out, **kwargs):
+        kwargs = {k: v for k, v in kwargs.items() if not k.startswith("extrap")}
+        return real(ds_in, ds_out, **kwargs)
+
+    monkeypatch.setattr(xesmf, "Regridder", losing)
+
+
+@requires_xesmf
+@pytest.mark.parametrize("rows", ["all", "every-other"])
+def test_lost_points_are_warned_of(monkeypatch, caplog, rows):
+    from roms_tools.regrid import _build_bilinear_regridder
+
+    source = _source()
+    lost = 7
+    if rows == "every-other":
+        # Valid points, but no cell with four valid corners.
+        source["mask"][1::2, :] = 0
+        lost = 9
+    _without_extrapolation(monkeypatch)
+
+    with caplog.at_level("WARNING"):
+        _build_bilinear_regridder(source, _target("line"), "inverse_dist")
+
+    assert f"{lost} of 9 target points got no" in caplog.text
+
+
+@requires_xesmf
+@pytest.mark.parametrize(
+    ("valid", "extrap_method"), [(1, "inverse_dist"), (0, "inverse_dist"), (1, None)]
+)
+def test_no_warning_if_no_point_is_lost(caplog, valid, extrap_method):
+    """Nor if the source has no valid point, or no extrapolation was asked for."""
+    from roms_tools.regrid import _build_bilinear_regridder
+
+    source = _source()
+    source["mask"] = source["mask"] * valid
+
+    with caplog.at_level("WARNING"):
+        _build_bilinear_regridder(source, _target("line"), extrap_method)
+
+    assert "target points got no" not in caplog.text

@@ -1,3 +1,4 @@
+import logging
 import warnings
 
 import numpy as np
@@ -53,8 +54,10 @@ def _mapped_anchor_point(ds_in: xr.Dataset) -> tuple[float, float] | None:
     """Return a point that bilinear regridding from ``ds_in`` is sure to map.
 
     This is the center of the first source cell whose four corners are all valid
-    (nonzero ``"mask"``, or any corner if there is no mask). Cells that cross the
-    0/360 or -180/180 line, or touch a pole, are passed over.
+    (nonzero ``"mask"``, or any corner if there is no mask). It is the center on the
+    sphere: ESMF's cells have great circles for sides, and the mean latitude and
+    longitude of a wide, flat cell can lie outside them. Cells that cross the 0/360
+    or -180/180 line, or touch a pole, are passed over.
 
     Parameters
     ----------
@@ -89,14 +92,39 @@ def _mapped_anchor_point(ds_in: xr.Dataset) -> tuple[float, float] | None:
         cells = valid[0, :-1] & valid[0, 1:] & valid[1, :-1] & valid[1, 1:]
         for i in np.flatnonzero(cells):
             if rectilinear:
-                corner_lat, corner_lon = lat[j : j + 2], lon[i : i + 2]
+                corner_lon, corner_lat = np.meshgrid(lon[i : i + 2], lat[j : j + 2])
             else:
                 corner_lat = lat[j : j + 2, i : i + 2]
                 corner_lon = lon[j : j + 2, i : i + 2]
             # A NaN coordinate fails both comparisons.
             if np.ptp(corner_lon) < 180 and np.abs(corner_lat).max() < 90:
-                return float(corner_lat.mean()), float(corner_lon.mean())
+                return _center_on_sphere(corner_lat, corner_lon)
     return None
+
+
+def _center_on_sphere(lat: np.ndarray, lon: np.ndarray) -> tuple[float, float]:
+    """Return ``(lat, lon)`` in degrees of the mean direction of some nearby points."""
+    west = float(lon.min())
+    phi, lam = np.deg2rad(lat), np.deg2rad(lon - west)
+    x = (np.cos(phi) * np.cos(lam)).mean()
+    y = (np.cos(phi) * np.sin(lam)).mean()
+    z = np.sin(phi).mean()
+    return (
+        float(np.rad2deg(np.arctan2(z, np.hypot(x, y)))),
+        west + float(np.rad2deg(np.arctan2(y, x))),
+    )
+
+
+def _warn_of_lost_points(regridder) -> None:
+    """Warn if target points of an extrapolating regridder got no weight."""
+    weights = regridder.weights.data
+    lost = np.unique(weights.coords[0][np.isnan(weights.data)]).size
+    if lost:
+        logging.warning(
+            f"{lost} of {weights.shape[0]} target points got no regridding weight, "
+            "although they should be extrapolated, and come out as NaN. This is a "
+            "defect in ESMF that comes and goes: build again."
+        )
 
 
 def _build_bilinear_regridder(
@@ -105,15 +133,15 @@ def _build_bilinear_regridder(
     extrap_method: str | None,
     extrap_kwargs: dict | None = None,
 ):
-    """Build a bilinear ``xe.Regridder`` that extrapolates every unmapped point.
+    """Build a bilinear ``xe.Regridder`` and keep ESMF from losing target points.
 
     ESMF (``_create_pointlist_of_points_not_in_wmat`` in ``ESMCI_Extrap.C``,
-    versions 8.2.0 to 8.9.1 at least) reads past the end of its sorted map of
+    versions 8.1.1 to 8.9.1 at least) reads past the end of its sorted map of
     weights for target points that follow the last mapped one. Now and then such
     a point is then left without a weight, and comes out as NaN. So for
     ``inverse_dist`` and ``nearest_s2d`` the weights are computed on the target
     plus one last row of points that are sure to be mapped, and that row's
-    weights are dropped. This can be removed once ESMF is mended.
+    weights are dropped. This can be removed once ESMF is fixed.
 
     ``creep_fill`` does not use that list of points, and the extra row would
     change its result, so it is built directly, as is ``None``.
@@ -135,7 +163,8 @@ def _build_bilinear_regridder(
     xesmf.Regridder
         A regridder from ``ds_in`` to ``ds_out``. If no source cell has four
         valid corners, there is no point to anchor the extra row on and the
-        regridder is built directly, so the defect above can still occur.
+        regridder is built directly. The defect above can then still occur, and a
+        warning says so when it does.
     """
     import xesmf as xe
 
@@ -144,45 +173,52 @@ def _build_bilinear_regridder(
         extrap_method=extrap_method,
         **_xesmf_extrap_kwargs(extrap_method, extrap_kwargs),
     )
-    anchor = None
-    if extrap_method in (ExtrapMethod.inverse_dist, ExtrapMethod.nearest_s2d):
-        anchor = _mapped_anchor_point(ds_in)
+    extrapolates = extrap_method in (
+        ExtrapMethod.inverse_dist,
+        ExtrapMethod.nearest_s2d,
+    )
+    anchor = _mapped_anchor_point(ds_in) if extrapolates else None
 
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=UserWarning, module="xesmf")
         if anchor is None:
-            return xe.Regridder(ds_in, ds_out, unmapped_to_nan=True, **kwargs)
-
-        lat = np.asarray(ds_out["lat"])
-        lon = np.asarray(ds_out["lon"])
-        if lat.ndim == 1:
-            lon, lat = np.meshgrid(lon, lat)
+            regridder = xe.Regridder(ds_in, ds_out, unmapped_to_nan=True, **kwargs)
         else:
-            lon = np.asarray(ds_out["lon"].transpose(*ds_out["lat"].dims))
-        row = np.ones((1, lat.shape[1]))
-        ds_extended = xr.Dataset(
-            {
-                "lat": (("y", "x"), np.concatenate([lat, anchor[0] * row])),
-                "lon": (("y", "x"), np.concatenate([lon, anchor[1] * row])),
-            }
-        )
-        weights = xe.Regridder(
-            ds_in, ds_extended, unmapped_to_nan=False, **kwargs
-        ).weights.data
+            lat = np.asarray(ds_out["lat"])
+            lon = np.asarray(ds_out["lon"])
+            if lat.ndim == 1:
+                lon, lat = np.meshgrid(lon, lat)
+            else:
+                lon = np.asarray(ds_out["lon"].transpose(*ds_out["lat"].dims))
+            row = np.ones((1, lat.shape[1]))
+            ds_extended = xr.Dataset(
+                {
+                    "lat": (("y", "x"), np.concatenate([lat, anchor[0] * row])),
+                    "lon": (("y", "x"), np.concatenate([lon, anchor[1] * row])),
+                }
+            )
+            weights = xe.Regridder(
+                ds_in, ds_extended, unmapped_to_nan=False, **kwargs
+            ).weights.data
 
-        # The extra row comes last, so the target's own points keep their numbers.
-        keep = weights.coords[0] < lat.size
-        return xe.Regridder(
-            ds_in,
-            ds_out,
-            unmapped_to_nan=True,
-            weights={
-                "row_dst": weights.coords[0][keep] + 1,
-                "col_src": weights.coords[1][keep] + 1,
-                "weights": weights.data[keep],
-            },
-            **kwargs,
-        )
+            # The extra row comes last, so the target's own points keep their numbers.
+            keep = weights.coords[0] < lat.size
+            regridder = xe.Regridder(
+                ds_in,
+                ds_out,
+                unmapped_to_nan=True,
+                weights={
+                    "row_dst": weights.coords[0][keep] + 1,
+                    "col_src": weights.coords[1][keep] + 1,
+                    "weights": weights.data[keep],
+                },
+                **kwargs,
+            )
+
+    # A source without a valid point has nothing to extrapolate from.
+    if extrapolates and ("mask" not in ds_in or bool((ds_in["mask"] != 0).any())):
+        _warn_of_lost_points(regridder)
+    return regridder
 
 
 class LateralRegridToROMS:
