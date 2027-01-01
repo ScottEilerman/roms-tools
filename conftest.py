@@ -402,6 +402,23 @@ def grid_with_closed_channels() -> Grid:
 
 
 @pytest.fixture(scope="session")
+def grid_with_closed_areas() -> Grid:
+    return Grid(
+        nx=40,
+        ny=20,
+        size_x=1000,
+        size_y=500,
+        center_lon=-6.5,
+        center_lat=36,
+        N=3,
+        closed_areas=[
+            {"name": "Strait of Gibraltar", "lon": [-5.9, -5.3], "lat": [35.7, 36.3]},
+            {"name": "Baía de Cádiz", "lon": [353.4, 353.8], "lat": [36.3, 36.9]},
+        ],
+    )
+
+
+@pytest.fixture(scope="session")
 def big_grid() -> Grid:
     return Grid(
         nx=5, ny=7, center_lon=-23, center_lat=61, rot=20, size_x=1800, size_y=2400
