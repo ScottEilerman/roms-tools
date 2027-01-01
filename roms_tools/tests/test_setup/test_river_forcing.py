@@ -2739,6 +2739,20 @@ class TestRiverForcingSpreadCells:
             base._get_river_sample_coords(["JkulsFjll"]),
         )
 
+    def test_no_water_leaves_through_the_boundary(self, iceland_test_grid):
+        # a coast that steps at the western edge: (4, 1) and (5, 1) are near the
+        # river and have a wet face onto the outermost column
+        mask = iceland_test_grid.ds["mask_rho"]
+        mask[:] = 1
+        mask[:6, 1:] = 0
+
+        rf = self.build(
+            iceland_test_grid, {"Thjorsa": [(5, 3)]}, spread_cells={"Thjorsa": 6}
+        )
+
+        cells = self.cells_of(rf, "Thjorsa")
+        assert set(cells) == {(5, 2), (5, 3), (5, 4), (5, 5), (5, 6), (5, 7)}
+
     def test_myroms_equal_point_sources(self, iceland_test_grid):
         # an island next to the western edge, whose ocean cells are not sources
         iceland_test_grid.ds["mask_rho"][5:8, 1] = 0

@@ -656,7 +656,9 @@ class RiverForcing:
 
         The ``indices`` attribute keeps the river's own cell, not the cells it
         is spread over. Distance is counted in grid cells, not km, and cells on
-        the outermost rows and columns are not used. There is no distance limit
+        the outermost rows and columns are not used, nor, for
+        ``convention="ucla"``, are cells with a wet face onto them, since water
+        through that face would leave the domain. There is no distance limit
         and no connectivity check, so a cell far away, across a narrow peninsula
         or on an island can be picked. Several of the cells can also face the
         same ocean cell. Look at the result with ``plot_locations``. A cell used
@@ -1881,9 +1883,12 @@ class RiverForcing:
                 f"Name the river itself, not a merged `{OVERLAP_RIVER_PREFIX}*` river. "
                 f"Available rivers: {', '.join(sorted(self.indices))}."
             )
-        faces = count_wet_faces(
-            self.grid.ds.mask_rho.values, interior_only=self.convention == "myroms"
-        )
+        mask = self.grid.ds.mask_rho.values
+        faces = count_wet_faces(mask, interior_only=self.convention == "myroms")
+        if self.convention == "ucla":
+            # ucla-roms splits a cell's discharge over all of its wet faces, and what
+            # crosses a face onto the outermost row or column leaves the domain
+            faces[faces != count_wet_faces(mask, interior_only=True)] = 0
         for name in self.spread_cells:
             if len(self.indices[name]) > 1:
                 raise ValueError(
