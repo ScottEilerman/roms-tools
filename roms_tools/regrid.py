@@ -4,6 +4,8 @@ import numpy as np
 import xarray as xr
 import xgcm
 
+from roms_tools.processing_methods import ExtrapMethod
+
 
 def _xesmf_extrap_kwargs(method: str | None, kwargs: dict | None) -> dict:
     """Map friendly extrapolation kwargs to ``xe.Regridder`` ``extrap_*`` kwargs.
@@ -45,6 +47,142 @@ def _xesmf_extrap_kwargs(method: str | None, kwargs: dict | None) -> dict:
         if value is not None:
             out[f"extrap_{key}"] = value
     return out
+
+
+def _mapped_anchor_point(ds_in: xr.Dataset) -> tuple[float, float] | None:
+    """Return a point that bilinear regridding from ``ds_in`` is sure to map.
+
+    This is the center of the first source cell whose four corners are all valid
+    (nonzero ``"mask"``, or any corner if there is no mask). Cells that cross the
+    0/360 or -180/180 line, or touch a pole, are passed over.
+
+    Parameters
+    ----------
+    ds_in : xarray.Dataset
+        Source grid as given to ``xe.Regridder``: ``"lat"`` and ``"lon"`` (1D
+        axes or 2D curvilinear) and optionally ``"mask"``.
+
+    Returns
+    -------
+    tuple of float or None
+        ``(lat, lon)`` of the point, or ``None`` if no source cell qualifies.
+    """
+    lat = np.asarray(ds_in["lat"])
+    lon = np.asarray(ds_in["lon"])
+    rectilinear = lat.ndim == 1
+    shape = (lat.size, lon.size) if rectilinear else lat.shape
+
+    mask = None
+    if "mask" in ds_in:
+        dims = (
+            (ds_in["lat"].dims[0], ds_in["lon"].dims[0])
+            if rectilinear
+            else ds_in["lat"].dims
+        )
+        mask = np.asarray(ds_in["mask"].transpose(*dims))
+
+    # One row of cells at a time, so that no array of the source's size is built.
+    for j in range(shape[0] - 1):
+        valid = (
+            np.ones((2, shape[1]), dtype=bool) if mask is None else mask[j : j + 2] != 0
+        )
+        cells = valid[0, :-1] & valid[0, 1:] & valid[1, :-1] & valid[1, 1:]
+        for i in np.flatnonzero(cells):
+            if rectilinear:
+                corner_lat, corner_lon = lat[j : j + 2], lon[i : i + 2]
+            else:
+                corner_lat = lat[j : j + 2, i : i + 2]
+                corner_lon = lon[j : j + 2, i : i + 2]
+            # A NaN coordinate fails both comparisons.
+            if np.ptp(corner_lon) < 180 and np.abs(corner_lat).max() < 90:
+                return float(corner_lat.mean()), float(corner_lon.mean())
+    return None
+
+
+def _build_bilinear_regridder(
+    ds_in: xr.Dataset,
+    ds_out: xr.Dataset,
+    extrap_method: str | None,
+    extrap_kwargs: dict | None = None,
+):
+    """Build a bilinear ``xe.Regridder`` that extrapolates every unmapped point.
+
+    ESMF (``_create_pointlist_of_points_not_in_wmat`` in ``ESMCI_Extrap.C``,
+    versions 8.2.0 to 8.9.1 at least) reads past the end of its sorted map of
+    weights for target points that follow the last mapped one. Now and then such
+    a point is then left without a weight, and comes out as NaN. So for
+    ``inverse_dist`` and ``nearest_s2d`` the weights are computed on the target
+    plus one last row of points that are sure to be mapped, and that row's
+    weights are dropped. This can be removed once ESMF is mended.
+
+    ``creep_fill`` does not use that list of points, and the extra row would
+    change its result, so it is built directly, as is ``None``.
+
+    Parameters
+    ----------
+    ds_in : xarray.Dataset
+        Source grid: ``"lat"``, ``"lon"`` and optionally ``"mask"``.
+    ds_out : xarray.Dataset
+        Target grid: ``"lat"`` and ``"lon"``, both 1D (rectilinear axes) or both
+        2D with the same dimensions.
+    extrap_method : str or None
+        xESMF extrapolation method.
+    extrap_kwargs : dict, optional
+        User-facing kwargs of the method, see :func:`_xesmf_extrap_kwargs`.
+
+    Returns
+    -------
+    xesmf.Regridder
+        A regridder from ``ds_in`` to ``ds_out``. If no source cell has four
+        valid corners, there is no point to anchor the extra row on and the
+        regridder is built directly, so the defect above can still occur.
+    """
+    import xesmf as xe
+
+    kwargs = dict(
+        method="bilinear",
+        extrap_method=extrap_method,
+        **_xesmf_extrap_kwargs(extrap_method, extrap_kwargs),
+    )
+    anchor = None
+    if extrap_method in (ExtrapMethod.inverse_dist, ExtrapMethod.nearest_s2d):
+        anchor = _mapped_anchor_point(ds_in)
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=UserWarning, module="xesmf")
+        if anchor is None:
+            return xe.Regridder(ds_in, ds_out, unmapped_to_nan=True, **kwargs)
+
+        lat = np.asarray(ds_out["lat"])
+        lon = np.asarray(ds_out["lon"])
+        if lat.ndim == 1:
+            lon, lat = np.meshgrid(lon, lat)
+        else:
+            lon = np.asarray(ds_out["lon"].transpose(*ds_out["lat"].dims))
+        row = np.ones((1, lat.shape[1]))
+        ds_extended = xr.Dataset(
+            {
+                "lat": (("y", "x"), np.concatenate([lat, anchor[0] * row])),
+                "lon": (("y", "x"), np.concatenate([lon, anchor[1] * row])),
+            }
+        )
+        weights = xe.Regridder(
+            ds_in, ds_extended, unmapped_to_nan=False, **kwargs
+        ).weights.data
+
+        # The extra row comes last, so the target's own points keep their numbers.
+        keep = weights.coords[0] < lat.size
+        return xe.Regridder(
+            ds_in,
+            ds_out,
+            unmapped_to_nan=True,
+            weights={
+                "row_dst": weights.coords[0][keep] + 1,
+                "col_src": weights.coords[1][keep] + 1,
+                "weights": weights.data[keep],
+            },
+            **kwargs,
+        )
 
 
 class LateralRegridToROMS:
@@ -141,7 +279,7 @@ class LateralRegridToROMS:
                 "source latitude/longitude coordinates)."
             )
         try:
-            import xesmf as xe
+            import xesmf  # noqa: F401
         except ImportError:
             raise ImportError(
                 "xesmf is required for masked regridding. Please install `roms-tools` via conda, which includes xesmf."
@@ -202,16 +340,9 @@ class LateralRegridToROMS:
             ds_out["lat"] = target_coords["lat"]
             ds_out["lon"] = target_coords["lon"]
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=UserWarning, module="xesmf")
-            self.regridder = xe.Regridder(
-                ds_in,
-                ds_out,
-                method="bilinear",
-                unmapped_to_nan=True,
-                extrap_method=extrap_method,
-                **_xesmf_extrap_kwargs(extrap_method, extrap_kwargs),
-            )
+        self.regridder = _build_bilinear_regridder(
+            ds_in, ds_out, extrap_method, extrap_kwargs
+        )
 
     def apply(self, da, method="linear"):
         """Regrid the provided data array.

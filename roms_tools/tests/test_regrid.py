@@ -3,11 +3,16 @@ import pytest
 import xarray as xr
 
 from roms_tools.regrid import (
+    LateralRegridToROMS,
     VerticalRegrid,
     per_variable_mask_name,
     select_source_mask,
     select_source_mask_name,
     source_mask_name,
+)
+from roms_tools.tests.regrid_test_utils import (
+    assert_targets_end_mapped,
+    spy_on_regridder,
 )
 
 try:
@@ -387,3 +392,192 @@ def test_select_source_mask_name_applies_the_guard_once():
         )
         is None
     )
+
+
+# Extrapolating regridders
+requires_xesmf = pytest.mark.skipif(xesmf is None, reason="xesmf required")
+
+EXTRAP = ["inverse_dist", "nearest_s2d"]
+
+
+def _source(masked=True):
+    """A 1 degree source, valid west of 8E when masked."""
+    lat, lon = np.arange(15.0), np.arange(20.0)
+    ds = xr.Dataset(coords={"lat": lat, "lon": lon})
+    if masked:
+        ds["mask"] = (("lat", "lon"), np.tile(lon < 8, (lat.size, 1)).astype("int32"))
+    return ds
+
+
+def _line_regridder(extrap_method="inverse_dist"):
+    """Regrid onto a boundary line that starts on valid source and ends on masked."""
+    source = _source()
+    line = np.linspace(3.3, 16.7, 4)
+    target = {
+        "lat": xr.DataArray(np.full(4, 7.4), dims="xi_rho"),
+        "lon": xr.DataArray(line, dims="xi_rho"),
+    }
+    return LateralRegridToROMS(
+        target,
+        {"latitude": "lat", "longitude": "lon"},
+        source_ds=source,
+        use_xesmf=True,
+        source_mask=source["mask"],
+        extrap_method=extrap_method,
+    ).regridder
+
+
+def _dense(regridder):
+    return np.asarray(regridder.weights.data.todense())
+
+
+@requires_xesmf
+@pytest.mark.parametrize("extrap_method", EXTRAP)
+def test_extrapolation_target_ends_with_a_mapped_row(monkeypatch, extrap_method):
+    real, calls = spy_on_regridder(monkeypatch)
+    regridder = _line_regridder(extrap_method)
+
+    assert_targets_end_mapped(real, calls)
+    assert regridder.shape_out == (1, 4)
+
+
+@requires_xesmf
+def test_repeated_builds_leave_no_target_point_without_weights():
+    for build in range(200):
+        assert not np.isnan(_dense(_line_regridder())).any(), f"build {build}"
+
+
+def _target(kind):
+    """Target points inside and outside the source, and on masked source."""
+    if kind == "rectilinear":
+        # The source's own nodes: points on the edges that cells share.
+        return xr.Dataset(coords={"lat": np.arange(15.0), "lon": np.arange(20.0)})
+    lon, lat = np.meshgrid(np.linspace(-1.3, 22.1, 9), np.linspace(2.2, 12.6, 5))
+    lat = lat + 0.07 * lon
+    if kind == "line":
+        lon, lat = lon[:1], lat[:1]
+    return xr.Dataset({"lat": (("y", "x"), lat), "lon": (("y", "x"), lon)})
+
+
+def _curvilinear_source():
+    source = _source()
+    lon, lat = np.meshgrid(source.lon.values, source.lat.values)
+    return xr.Dataset(
+        {
+            "lat": (("j", "i"), lat + 0.1 * lon),
+            "lon": (("j", "i"), lon - 0.1 * lat),
+            "mask": (("j", "i"), source.mask.values),
+        }
+    )
+
+
+@requires_xesmf
+@pytest.mark.parametrize("extrap_method", EXTRAP)
+@pytest.mark.parametrize("target_kind", ["line", "curvilinear", "rectilinear"])
+@pytest.mark.parametrize("source_kind", ["masked", "unmasked", "curvilinear"])
+def test_extra_row_does_not_change_the_weights(source_kind, target_kind, extrap_method):
+    from roms_tools.regrid import _build_bilinear_regridder
+
+    if source_kind == "curvilinear":
+        source = _curvilinear_source()
+    else:
+        source = _source(masked=source_kind == "masked")
+    target = _target(target_kind)
+
+    # The plain build can itself lose a point; take one that is complete.
+    for _ in range(50):
+        plain = xesmf.Regridder(
+            source,
+            target,
+            method="bilinear",
+            unmapped_to_nan=True,
+            extrap_method=extrap_method,
+        )
+        if not np.isnan(_dense(plain)).any():
+            break
+    built = _build_bilinear_regridder(source, target, extrap_method)
+
+    assert not np.isnan(_dense(plain)).any()
+    assert built.shape_out == plain.shape_out
+    assert built.out_horiz_dims == plain.out_horiz_dims
+    np.testing.assert_array_equal(_dense(built), _dense(plain))
+
+
+def _fake_regridder(monkeypatch):
+    """Stand in for ``xe.Regridder``: released xESMF rejects ``creep_fill``."""
+    calls = []
+
+    def fake(ds_in, ds_out, **kwargs):
+        calls.append((ds_in, ds_out, kwargs))
+
+    monkeypatch.setattr(xesmf, "Regridder", fake)
+    return calls
+
+
+@requires_xesmf
+@pytest.mark.parametrize("extrap_method", [None, "creep_fill"])
+def test_no_extra_row_without_a_point_list(monkeypatch, extrap_method):
+    from roms_tools.regrid import _build_bilinear_regridder
+
+    calls = _fake_regridder(monkeypatch)
+    target = _target("curvilinear")
+    _build_bilinear_regridder(_source(), target, extrap_method)
+
+    ((_, ds_out, kwargs),) = calls
+    assert ds_out is target
+    assert "weights" not in kwargs
+    assert kwargs["extrap_method"] == extrap_method
+
+
+@requires_xesmf
+def test_no_valid_source_cell_builds_directly(monkeypatch):
+    from roms_tools.regrid import _build_bilinear_regridder
+
+    source = _source()
+    # Valid points, but no cell with four valid corners.
+    source["mask"] = source["mask"] * 0
+    source["mask"][::2, :] = 1
+    target = _target("line")
+    _, calls = spy_on_regridder(monkeypatch)
+    _build_bilinear_regridder(source, target, "nearest_s2d")
+
+    ((_, ds_out, kwargs),) = calls
+    assert ds_out is target
+    assert "weights" not in kwargs
+
+
+@pytest.mark.parametrize(
+    ("lat", "lon", "expected"),
+    [
+        ([0.0, 1.0], [10.0, 11.0], (0.5, 10.5)),
+        # The cell across the 0/360 line, then across -180/180, is passed over.
+        ([0.0, 1.0], [359.0, 0.0, 1.0], (0.5, 0.5)),
+        ([0.0, 1.0], [179.0, -180.0, -179.0], (0.5, -179.5)),
+        # So is a cell that touches a pole.
+        ([90.0, 89.0, 88.0], [10.0, 11.0], (88.5, 10.5)),
+        # A NaN coordinate.
+        ([0.0, 1.0], [np.nan, 11.0, 12.0], (0.5, 11.5)),
+        # No cell at all.
+        ([0.0], [10.0, 11.0], None),
+        ([0.0, 1.0], [10.0], None),
+        ([], [], None),
+    ],
+)
+def test_mapped_anchor_point(lat, lon, expected):
+    from roms_tools.regrid import _mapped_anchor_point
+
+    ds = xr.Dataset(coords={"lat": np.array(lat), "lon": np.array(lon)})
+    assert _mapped_anchor_point(ds) == expected
+
+
+def test_mapped_anchor_point_is_in_a_cell_with_four_valid_corners():
+    from roms_tools.regrid import _mapped_anchor_point
+
+    mask = np.array([[0, 1, 1], [1, 1, 1], [1, 1, 1]])
+    ds = xr.Dataset(
+        {"mask": (("lon", "lat"), mask.T)},  # stored transposed
+        coords={"lat": [0.0, 1.0, 2.0], "lon": [10.0, 11.0, 12.0]},
+    )
+    assert _mapped_anchor_point(ds) == (0.5, 11.5)
+    ds["mask"] = ds["mask"] * 0
+    assert _mapped_anchor_point(ds) is None

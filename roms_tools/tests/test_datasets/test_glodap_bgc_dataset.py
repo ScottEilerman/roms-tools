@@ -13,6 +13,10 @@ from roms_tools.processing_methods import BOTTOM_FILL_BLEND_M, _xesmf_available
 from roms_tools.regrid import per_variable_mask_name
 from roms_tools.setup.utils import compute_in_situ_density
 from roms_tools.tests.glodap_test_utils import write_synthetic_glodap
+from roms_tools.tests.regrid_test_utils import (
+    assert_targets_end_mapped,
+    spy_on_regridder,
+)
 
 DEPTH = np.array([0.0, 10.0, 20.0, 30.0, 50.0, 100.0, 200.0])
 LAT = np.array([10.0, 11.0, 12.0])
@@ -327,6 +331,24 @@ def test_extrapolating_twice_leaves_no_stale_per_variable_mask(tmp_path, use_das
     data.extrapolate_deepest_to_bottom()
     assert "mask_silicate" not in data.ds
     assert "mask_TCO2" in data.ds
+
+
+@pytest.mark.skipif(not _xesmf_available(), reason="xesmf required for the xESMF fill")
+def test_xesmf_source_fill_target_ends_with_a_mapped_row(
+    tmp_path, use_dask, monkeypatch
+):
+    data = _gap_dataset(tmp_path, use_dask)
+    # Land along the end of the grid, where ESMF can lose a point to extrapolate.
+    for name in list(data.ds.data_vars):
+        if name.startswith("mask"):
+            data.ds[name][{data.dim_names["latitude"]: -1}] = 0
+    real, calls = spy_on_regridder(monkeypatch)
+
+    data.apply_xesmf_source_fill()
+
+    assert_targets_end_mapped(real, calls)
+    for name in data.var_names.values():
+        assert not data.ds[name].isnull().any(), name
 
 
 #: A column NO3 (the variable the shared mask comes from) lacks and every other

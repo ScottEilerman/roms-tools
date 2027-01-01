@@ -46,7 +46,7 @@ from roms_tools.processing_methods import (
     PrefillMethod,
 )
 from roms_tools.regrid import (
-    _xesmf_extrap_kwargs,
+    _build_bilinear_regridder,
     per_variable_mask_name,
     source_mask_name,
 )
@@ -911,20 +911,16 @@ class LatLonDataset:
                 coords={"lat": lat_vals, "lon": lon_vals},
             )
             ds_out = xr.Dataset(coords={"lat": lat_vals, "lon": lon_vals})
-            kwargs = dict(method="bilinear", unmapped_to_nan=True, extrap_method=method)
-            kwargs.update(
-                _xesmf_extrap_kwargs(
-                    method,
-                    {
-                        "num_levels": num_levels,
-                        "num_src_pnts": num_src_pnts,
-                        "dist_exponent": dist_exponent,
-                    },
-                )
+            return _build_bilinear_regridder(
+                ds_in,
+                ds_out,
+                method,
+                {
+                    "num_levels": num_levels,
+                    "num_src_pnts": num_src_pnts,
+                    "dist_exponent": dist_exponent,
+                },
             )
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=UserWarning, module="xesmf")
-                return xe.Regridder(ds_in, ds_out, **kwargs)
 
         def _fill(da, rg):
             renamed = da.rename({lat: "lat", lon: "lon"})

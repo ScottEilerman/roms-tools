@@ -1,0 +1,1 @@
+Forcing and initial condition files regridded with xESMF, and `inverse_dist` or `nearest_s2d` extrapolation or source prefill, can no longer come out with random gaps (NaN, or wrong values where NaNs are filled or not checked) caused by a defect in ESMF, seen on macOS.
