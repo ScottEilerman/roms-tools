@@ -117,10 +117,10 @@ class Grid:
 
         - "name" (str): A name for the area, different from the others.
         - "lon" (list of two numbers): The western and the eastern edge, in degrees,
-          within [-180, 180] or [0, 360], whichever the grid uses. The area runs
-          eastward from the first value to the second. If it crosses the dateline or
-          the prime meridian, the first value can be the larger one, as in
-          ``[170, -170]`` or ``[350, 10]``; the area is then at most 180 degrees wide.
+          both within [-180, 180] or both within [0, 360]. Either works for any grid. The
+          area runs eastward from the first value to the second, so one that crosses
+          the dateline or the prime meridian is written like ``[170, -170]`` or
+          ``[350, 10]``. It is at most 180 degrees wide, or the full circle.
         - "lat" (list of two numbers): The southern and the northern edge, in degrees.
 
         For example, ``[{"name": "Strait of Gibraltar", "lon": [-5.9, -5.3], "lat":
@@ -130,7 +130,8 @@ class Grid:
         narrow channels are closed and enclosed basins are filled. The fill keeps only
         the largest water body, so a sea that a closed strait cuts off becomes land too.
         At the edge of the grid, let an area reach beyond it: water left open along the
-        outermost cells still connects the two sides.
+        outermost cells still joins the two sides when basins are filled, so the sea
+        stays water.
 
         An area without any water raises an error. Areas may overlap; a cell in two of
         them counts for the first. The number of cells each area closed, and the water
@@ -240,7 +241,7 @@ class Grid:
                     + " Either `filename` or (`nx`, `ny`, `size_x`, `size_y`, `center_lon`, `center_lat`) are accepted."
                 )
 
-            if self.closed_areas is not None:
+            if self.closed_areas:
                 raise ValueError(
                     "`closed_areas` cannot be combined with `filename`: the mask is read "
                     "from the file. Load the grid without it, then call "
@@ -373,6 +374,7 @@ class Grid:
             Updates the `self.ds` attribute in place with the new mask.
 
         """
+        had_closed_areas = bool(self.closed_areas)
         # Determine if we should close narrow channels
         should_close = (
             close_narrow_channels
@@ -396,6 +398,10 @@ class Grid:
 
         # Update velocity masks after modifying mask_rho
         add_velocity_masks(self.ds)
+        # Closed areas must be closed in mask_coarse as well. Other changes of the mask
+        # leave it as it was.
+        if (had_closed_areas or self.closed_areas) and "mask_coarse" in self.ds:
+            self._coarsen()
 
     def update_topography(
         self,
@@ -1151,7 +1157,14 @@ class Grid:
         return grid
 
     def grid_to_dict(self) -> dict:
-        """Put all grid parameters into a dictionary."""
+        """Put all grid parameters into a dictionary.
+
+        Raises
+        ------
+        ValueError
+            If only the grid's file name can be recorded, and `closed_areas` were
+            changed after loading the file.
+        """
         data = asdict(self)
         data = pop_grid_data(data)
 
@@ -1160,6 +1173,16 @@ class Grid:
         if any(
             data[k] is None for k in ["size_x", "size_y", "topography_source", "hmin"]
         ):
+            if os.path.exists(data["filename"]):
+                with xr.open_dataset(data["filename"]) as ds:
+                    areas_in_file = get_closed_areas(ds)
+                if areas_in_file != self.closed_areas:
+                    raise ValueError(
+                        "This grid can be recorded only by the name of its file, "
+                        f"{data['filename']}, whose mask was made with other "
+                        "`closed_areas`. Save the grid with `save`, load the new file "
+                        "with `Grid(filename=...)`, and use that grid."
+                    )
             data = {"filename": os.path.abspath(data["filename"])}
         elif "filename" in data:
             del data["filename"]

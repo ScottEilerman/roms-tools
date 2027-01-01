@@ -76,8 +76,9 @@ def add_mask(
     Raises
     ------
     ValueError
-        If ``closed_areas`` is malformed, or if one of its areas holds no water.
-        ``ds`` is then unchanged.
+        If ``closed_areas`` is malformed, if one of its areas holds no water, or if they
+        leave nothing of the ocean that the grid has without them. ``ds`` is then
+        unchanged.
     """
     areas = _check_closed_areas(closed_areas)
 
@@ -127,13 +128,11 @@ def add_mask(
         if verbose:
             start_time = time.time()
         mask_without_closures = mask.copy()
-        cells_closed = _close_areas(mask.values, ds, areas)
+        closed, cells_closed = _close_areas(mask.values, ds, areas)
         if verbose:
             logging.info(
                 f"Closing the named areas: {time.time() - start_time:.3f} seconds"
             )
-
-    ds = _add_coastlines_metadata(ds, shapefile)
 
     # Close narrow channels if requested
     if close_narrow_channels:
@@ -147,28 +146,41 @@ def add_mask(
             logging.info(
                 f"Closing narrow channels: {time.time() - start_time:.3f} seconds"
             )
-    ds.attrs["close_narrow_channels"] = str(close_narrow_channels)
 
     # fill enclosed basins with land
     if verbose:
         start_time = time.time()
-    mask_before_fill = mask.values.copy()
+    if areas:
+        mask_before_fill = mask.values.copy()
     mask = _fill_enclosed_basins(mask.values)
     if verbose:
         logging.info(
             f"Filling enclosed basins with land: {time.time() - start_time:.3f} seconds"
         )
 
+    # Describe the basins cut off before the edges change
+    if areas:
+        if close_narrow_channels:
+            _close_narrow_channels(mask_without_closures, max_iterations=10)
+        ocean_without_closures = _fill_enclosed_basins(mask_without_closures.values) > 0
+        basins = _describe_cut_off_basins(
+            mask_before_fill > mask, ocean_without_closures, ds
+        )
+
+    # adjust mask boundaries by copying values from adjacent cells
+    mask = handle_boundaries(mask)
+    if areas:
+        # the copy can reopen a closed cell on the outermost row or column
+        mask[closed] = 0
+        _check_remaining_water(mask > 0, ocean_without_closures, areas)
+
+    ds = _add_coastlines_metadata(ds, shapefile)
+    ds.attrs["close_narrow_channels"] = str(close_narrow_channels)
+
     # Record what the closures did
     ds.attrs.pop(CLOSED_AREAS_ATTR, None)
     ds.attrs.pop(CLOSED_AREAS_FILLED_BASINS_ATTR, None)
     if areas:
-        if close_narrow_channels:
-            _close_narrow_channels(mask_without_closures, max_iterations=10)
-        ocean_without_closures = _fill_enclosed_basins(mask_without_closures.values)
-        basins = _describe_cut_off_basins(
-            mask_before_fill > mask, ocean_without_closures > 0, ds
-        )
         ds.attrs[CLOSED_AREAS_ATTR] = json.dumps(
             [
                 {**area, "cells_closed": cells}
@@ -176,12 +188,6 @@ def add_mask(
             ]
         )
         ds.attrs[CLOSED_AREAS_FILLED_BASINS_ATTR] = json.dumps(basins)
-
-    # adjust mask boundaries by copying values from adjacent cells
-    mask = handle_boundaries(mask)
-    if areas:
-        # the copy can reopen a closed cell on the outermost row or column
-        mask[in_closed_areas(ds, areas)] = 0
 
     ds["mask_rho"] = xr.DataArray(mask.astype(np.int32), dims=("eta_rho", "xi_rho"))
     ds["mask_rho"].attrs = {
@@ -279,13 +285,19 @@ def _check_closed_areas(
             )
 
         west, east = _check_range(area["lon"], -180.0, 360.0, f"{where}: `lon`")
-        width = _eastward_width(west, east)
-        if not 0 < width <= 360 or (west > east and width > 180):
+        if min(west, east) < 0 and max(west, east) > 180:
             raise ValueError(
-                f"{where}: `lon` must run from west to east; got [{west}, {east}]. The "
-                "first value may be the larger one only where the area crosses the "
-                "dateline or the prime meridian, as in [170, -170] or [350, 10], and "
-                "then the area is at most 180 degrees wide."
+                f"{where}: `lon` must lie within [-180, 180] or within [0, 360]; got "
+                f"[{west}, {east}]."
+            )
+        width = _eastward_width(west, east)
+        # A range that is reversed by less than the rounding is 360 wide too
+        if not (0 < width <= 180 or (width == 360 and west < east)):
+            raise ValueError(
+                f"{where}: `lon` must run eastward over at most 180 degrees, or over all "
+                f"360; got [{west}, {east}], which is {width:g} degrees wide. An area "
+                "that crosses the dateline or the prime meridian is written like "
+                "[170, -170] or [350, 10]. Split a wider one in two."
             )
 
         areas.append({"name": name, "lon": [west, east], "lat": [south, north]})
@@ -315,8 +327,9 @@ def _eastward_width(west: float, east: float) -> float:
     """Return the degrees of longitude from ``west`` eastward to ``east``.
 
     Values in increasing order are taken as written, so [-180, 180] is the full circle.
+    Rounding to 1e-9 degrees (0.1 mm) removes what the subtraction adds.
     """
-    return east - west if east > west else (east - west) % 360
+    return float(np.round(east - west if east > west else (east - west) % 360, 9))
 
 
 def in_closed_areas(
@@ -341,11 +354,12 @@ def in_closed_areas(
     for area in closed_areas:
         west, east = area["lon"]
         south, north = area["lat"]
-        # Rounding to 1e-9 degrees (0.1 mm) keeps a point on the edge of the area inside
-        # it whichever longitude convention the area and the grid use
+        # Rounded like the width, a point on the edge of the area lies inside it
+        # whichever longitude convention the area and the grid use
         offset = np.round((lon - west) % 360, 9) % 360
-        width = np.round(_eastward_width(west, east), 9)
-        inside |= (offset <= width) & (lat >= south) & (lat <= north)
+        inside |= (
+            (offset <= _eastward_width(west, east)) & (lat >= south) & (lat <= north)
+        )
     return inside
 
 
@@ -368,7 +382,7 @@ def get_closed_areas(ds: xr.Dataset) -> list[dict[str, Any]] | None:
 
 def _close_areas(
     mask: np.ndarray, ds: xr.Dataset, areas: list[dict[str, Any]]
-) -> list[int]:
+) -> tuple[np.ndarray, list[int]]:
     """Turn the water in the named areas to land, in place.
 
     Parameters
@@ -382,6 +396,8 @@ def _close_areas(
 
     Returns
     -------
+    np.ndarray
+        Boolean array of the cells that lie in an area.
     list of int
         The number of cells each area closed. A cell in two areas counts for the first,
         so the numbers add up to the number of cells closed, and an area inside an
@@ -418,7 +434,7 @@ def _close_areas(
         )
 
     mask[closed] = 0
-    return cells_closed
+    return closed, cells_closed
 
 
 def _describe_cut_off_basins(
@@ -458,6 +474,48 @@ def _describe_cut_off_basins(
         }
         for i in np.argsort(-cells, kind="stable")
     ]
+
+
+def _check_remaining_water(
+    water: np.ndarray, ocean_without_closures: np.ndarray, areas: list[dict[str, Any]]
+) -> None:
+    """Check the final mask against the ocean in the mask made without the closures.
+
+    Parameters
+    ----------
+    water : np.ndarray
+        Boolean array of the water in the final mask.
+    ocean_without_closures : np.ndarray
+        Boolean array of the ocean in the mask made without the closures, before its
+        edges are adjusted.
+    areas : list of dict
+        Checked areas.
+
+    Raises
+    ------
+    ValueError
+        If nothing of that ocean is left.
+
+    Warns
+    -----
+    If the closures split it into bodies that are all still water. That happens where
+    the outermost cells joined the bodies when enclosed basins were filled, and adjusting
+    the edges then cut that link.
+    """
+    if not (water & ocean_without_closures).any():
+        raise ValueError(
+            "The `closed_areas` leave nothing of the ocean that the grid has without "
+            f"them: {', '.join(repr(area['name']) for area in areas)}. Make them smaller."
+        )
+
+    _, n_bodies = label(water)
+    bodies_without_closures, _ = label(handle_boundaries(ocean_without_closures.copy()))
+    if n_bodies > np.unique(bodies_without_closures[water]).size:
+        logging.warning(
+            "The `closed_areas` cut off water that stays in the mask, because the "
+            "outermost cells of the grid still joined it to the ocean when enclosed "
+            "basins were filled. Let the areas reach beyond the edge of the grid."
+        )
 
 
 def _fill_enclosed_basins(mask: np.ndarray) -> np.ndarray:
