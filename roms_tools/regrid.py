@@ -122,8 +122,9 @@ def _warn_of_lost_points(regridder) -> None:
     if lost:
         logging.warning(
             f"{lost} of {weights.shape[0]} target points got no regridding weight, "
-            "although they should be extrapolated, and come out as NaN. This is a "
-            "defect in ESMF that comes and goes: build again."
+            "although they should be extrapolated, and come out as NaN. This is usually "
+            "a defect in ESMF that comes and goes: build again. If the same points are "
+            "lost each time, check their coordinates."
         )
 
 
