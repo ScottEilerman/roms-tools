@@ -18,7 +18,7 @@ from roms_tools.setup.boundary_forcing import (  # noqa: F401
     BoundaryForcing,
     BoundaryForcingSource,
 )
-from roms_tools.setup.cdr_forcing import CDRForcing  # noqa: F401
+from roms_tools.setup.cdr_forcing import CDRForcing, cdr_tracer_map  # noqa: F401
 from roms_tools.setup.cdr_release import TracerPerturbation, VolumeRelease  # noqa: F401
 from roms_tools.setup.initial_conditions import (  # noqa: F401
     InitialConditions,
