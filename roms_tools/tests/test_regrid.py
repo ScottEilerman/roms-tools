@@ -570,14 +570,21 @@ def test_mapped_anchor_point(lat, lon, expected):
     assert _mapped_anchor_point(ds) == expected
 
 
-def test_mapped_anchor_point_is_in_a_cell_with_four_valid_corners():
+@pytest.mark.parametrize(
+    ("invalid", "expected_lon"),
+    [((0, 0), 11.5), ((1, 0), 11.5), ((0, 1), 12.5), ((1, 1), 12.5)],
+)
+def test_mapped_anchor_point_is_in_a_cell_with_four_valid_corners(
+    invalid, expected_lon
+):
     from roms_tools.regrid import _mapped_anchor_point
 
-    mask = np.array([[0, 1, 1], [1, 1, 1], [1, 1, 1]])
+    mask = np.ones((2, 4))
+    mask[invalid] = 0
     ds = xr.Dataset(
         {"mask": (("lon", "lat"), mask.T)},  # stored transposed
-        coords={"lat": [0.0, 1.0, 2.0], "lon": [10.0, 11.0, 12.0]},
+        coords={"lat": [0.0, 1.0], "lon": [10.0, 11.0, 12.0, 13.0]},
     )
-    assert _mapped_anchor_point(ds) == (0.5, 11.5)
+    assert _mapped_anchor_point(ds) == (0.5, expected_lon)
     ds["mask"] = ds["mask"] * 0
     assert _mapped_anchor_point(ds) is None
